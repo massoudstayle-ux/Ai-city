@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BenchSpot, BuildingCollider, RampCollider } from './types';
+import { BenchSpot, BuildingCollider, CircleCollider, RampCollider } from './types';
 import {
   createAwningStripeTexture,
   createBillboardTexture,
@@ -27,6 +27,7 @@ export interface BuildCityWorldOptions {
 
 export interface CityWorld {
   buildings: BuildingCollider[];
+  props: CircleCollider[];
   ramps: RampCollider[];
   benches: BenchSpot[];
   fountainCenters: Array<{ x: number; z: number }>;
@@ -292,6 +293,7 @@ export function buildCityWorld(
   const loadGroundPbrMaps = options?.loadGroundPbrMaps ?? !isMobile;
 
   const buildings: BuildingCollider[] = [];
+  const props: CircleCollider[] = [];
   const ramps: RampCollider[] = [];
 
   const roadCoords = [-120, -80, -40, 0, 40, 80, 120];
@@ -735,14 +737,12 @@ export function buildCityWorld(
           proceduralMeshes: [basin, waterDisk, obelisk],
         });
 
-        // Gentle collider at centerpiece base so cars don't clip through fountain/gazebo
-        buildings.push({
-          minX: bx - 2.1,
-          maxX: bx + 2.1,
-          minZ: bz - 2.1,
-          maxZ: bz + 2.1,
-          height: 4.5,
-          color: '#cbd5e1',
+        // Solid circular collider for plaza fountain basin / gazebo centerpiece
+        props.push({
+          x: bx,
+          z: bz,
+          radius: 3.35,
+          kind: 'fountain',
         });
 
         // Mix of realistic palms and leafy shade trees in plazas
@@ -1041,6 +1041,13 @@ export function buildCityWorld(
     const tint = 0.88 + (i % 5) * 0.05;
     colorHelper.setRGB(tint, Math.min(1, tint * 1.04), tint * 0.92);
     palmCrownInst.setColorAt(i, colorHelper);
+
+    props.push({
+      x: px,
+      z: pz,
+      radius: 0.36 * scale,
+      kind: 'tree',
+    });
   });
   palmTrunkInst.instanceMatrix.needsUpdate = true;
   coconutInst.instanceMatrix.needsUpdate = true;
@@ -1072,6 +1079,13 @@ export function buildCityWorld(
       const tint = 0.84 + (i % 4) * 0.08;
       colorHelper.setRGB(0.24 * tint, 0.62 * tint, 0.28 * tint);
       shadeCanopyInst.setColorAt(i, colorHelper);
+
+      props.push({
+        x: sx,
+        z: sz,
+        radius: 0.42 * scale,
+        kind: 'tree',
+      });
     });
     shadeTrunkInst.instanceMatrix.needsUpdate = true;
     shadeCanopyInst.instanceMatrix.needsUpdate = true;
@@ -1104,6 +1118,13 @@ export function buildCityWorld(
     dummy.updateMatrix();
     poleInst.setMatrixAt(i, dummy.matrix);
     bulbInst.setMatrixAt(i, dummy.matrix);
+
+    props.push({
+      x: lx,
+      z: lz,
+      radius: 0.24,
+      kind: 'pole',
+    });
   });
   poleInst.instanceMatrix.needsUpdate = true;
   bulbInst.instanceMatrix.needsUpdate = true;
@@ -1121,11 +1142,13 @@ export function buildCityWorld(
       dummy.scale.setScalar(1);
       dummy.updateMatrix();
       tlTransforms.push(dummy.matrix.clone());
+      props.push({ x: rx - 6.55, z: rz - 6.55, radius: 0.25, kind: 'pole' });
 
       dummy.position.set(rx + 6.55, 0.14, rz + 6.55);
       dummy.rotation.set(0, Math.PI, 0);
       dummy.updateMatrix();
       tlTransforms.push(dummy.matrix.clone());
+      props.push({ x: rx + 6.55, z: rz + 6.55, radius: 0.25, kind: 'pole' });
     }
   }
   const tlPost = new THREE.CylinderGeometry(0.09, 0.12, 5.4, 8).translate(0, 2.7, 0);
@@ -1171,6 +1194,13 @@ export function buildCityWorld(
       dummy.scale.setScalar(1);
       dummy.updateMatrix();
       hydrantInst.setMatrixAt(i, dummy.matrix);
+
+      props.push({
+        x: hx,
+        z: hz,
+        radius: 0.25,
+        kind: 'hydrant',
+      });
     });
     hydrantInst.instanceMatrix.needsUpdate = true;
     hydrantInst.computeBoundingSphere();
@@ -1189,6 +1219,14 @@ export function buildCityWorld(
       dummy.updateMatrix();
       woodInst.setMatrixAt(i, dummy.matrix);
       frameInst.setMatrixAt(i, dummy.matrix);
+
+      // Two overlapping circles along the 1.7m bench width
+      const tx = Math.cos(spot.heading) * 0.45;
+      const tz = -Math.sin(spot.heading) * 0.45;
+      props.push(
+        { x: spot.x - tx, z: spot.z - tz, radius: 0.44, kind: 'bench', benchId: spot.id },
+        { x: spot.x + tx, z: spot.z + tz, radius: 0.44, kind: 'bench', benchId: spot.id }
+      );
     });
     woodInst.instanceMatrix.needsUpdate = true;
     frameInst.instanceMatrix.needsUpdate = true;
@@ -1215,6 +1253,18 @@ export function buildCityWorld(
     seatBench.position.set(0, 0.48, -0.1);
     shelter.add(frameA, frameB, roof, backGlass, seatBench);
     scene.add(shelter);
+
+    // Solid AABB collider for bus stop shelter (rot is Math.PI / 2)
+    const halfW = Math.abs(Math.cos(rot)) * 1.3 + Math.abs(Math.sin(rot)) * 0.58;
+    const halfD = Math.abs(Math.sin(rot)) * 1.3 + Math.abs(Math.cos(rot)) * 0.58;
+    buildings.push({
+      minX: sx - halfW,
+      maxX: sx + halfW,
+      minZ: sz - halfD,
+      maxZ: sz + halfD,
+      height: 2.4,
+      color: '#475569',
+    });
   });
 
   // 8. Stunt Ramps placed on key boulevards
@@ -1333,6 +1383,7 @@ export function buildCityWorld(
 
   return {
     buildings,
+    props,
     ramps,
     benches: benchSpots,
     fountainCenters,

@@ -1526,8 +1526,9 @@ export class GameEngine {
       const v = this.activeVehicle;
       const sideX = Math.cos(v.heading) * -2.2;
       const sideZ = -Math.sin(v.heading) * -2.2;
-      this.playerX = v.x + sideX;
-      this.playerZ = v.z + sideZ;
+      const exitPos = this.resolveCircleCollisions(v.x + sideX, v.z + sideZ, 0.45);
+      this.playerX = exitPos.x;
+      this.playerZ = exitPos.z;
       this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
       this.playerVy = 0;
       this.playerHeading = v.heading;
@@ -1632,8 +1633,51 @@ export class GameEngine {
       this.playerHeading += diff * (1 - Math.exp(-14 * dt));
     }
 
-    // Building & perimeter collision
-    const resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.45);
+    // Building, prop & perimeter collision
+    let resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.45);
+    this.playerX = resolved.x;
+    this.playerZ = resolved.z;
+
+    // Player-on-foot vs all Vehicles (cannot walk through parked cars; moving cars knock/damage player)
+    for (const v of this.vehicles) {
+      const hitV = this.resolvePointAgainstVehicle(this.playerX, this.playerZ, 0.45, v);
+      if (hitV.hit) {
+        this.playerX = hitV.x;
+        this.playerZ = hitV.z;
+        const speedAbs = Math.abs(v.speed);
+        if (speedAbs > 4.5 && v.stunTimer <= 0) {
+          v.stunTimer = 0.75;
+          this.playerX += hitV.nx * 0.9;
+          this.playerZ += hitV.nz * 0.9;
+          this.playerVy = Math.max(this.playerVy, 3.4);
+          this.damagePlayer(Math.min(24, Math.round(speedAbs * 0.9)));
+        }
+      }
+    }
+
+    // Player-on-foot vs Pedestrians (solid character separation)
+    for (const ped of this.peds) {
+      if (ped.knockTimer > 0) continue;
+      const dx = this.playerX - ped.x;
+      const dz = this.playerZ - ped.z;
+      const distSq = dx * dx + dz * dz;
+      const minDist = 0.78;
+      if (distSq < minDist * minDist && distSq > 0.0001) {
+        const dist = Math.sqrt(distSq);
+        const overlap = minDist - dist;
+        const nx = dx / dist;
+        const nz = dz / dist;
+        this.playerX += nx * overlap * 0.6;
+        this.playerZ += nz * overlap * 0.6;
+        if (!ped.inConversation) {
+          ped.x -= nx * overlap * 0.4;
+          ped.z -= nz * overlap * 0.4;
+        }
+      }
+    }
+
+    // Re-clamp against walls/props after entity push-out
+    resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.45);
     this.playerX = resolved.x;
     this.playerZ = resolved.z;
 
@@ -1762,21 +1806,18 @@ export class GameEngine {
     // Move along vehicle forward (+Z in local vehicle frame -> sin(heading), cos(heading))
     const fwdX = Math.sin(v.heading);
     const fwdZ = Math.cos(v.heading);
-    const nextX = v.x + fwdX * v.speed * dt;
-    const nextZ = v.z + fwdZ * v.speed * dt;
+    v.x += fwdX * v.speed * dt;
+    v.z += fwdZ * v.speed * dt;
 
-    // Collide with buildings
-    const colRadius = v.rig.width * 0.56;
-    const resolved = this.resolveCircleCollisions(nextX, nextZ, colRadius);
-    if (resolved.hit) {
+    // Full car-body collision (front & rear bumper circles vs buildings, trees, poles, hydrants, benches, fountains)
+    const bodyRes = this.resolveVehicleWorldCollisions(v);
+    if (bodyRes.hit) {
       const impact = Math.abs(v.speed);
-      if (impact > 11) {
-        this.sound.playImpact(Math.min(1, impact / 35));
+      if (impact > 7) {
+        this.sound.playImpact(Math.min(1, impact / 32));
       }
-      v.speed *= 0.35;
+      v.speed = impact > 10 ? -v.speed * 0.24 : v.speed * 0.35;
     }
-    v.x = resolved.x;
-    v.z = resolved.z;
 
     // Ramp & gravity physics
     const groundY = this.getGroundHeight(v.x, v.z);
@@ -1924,61 +1965,85 @@ export class GameEngine {
       }
 
       if (Math.abs(v.speed) > 0.08) {
-        const nx = v.x + Math.sin(v.heading) * v.speed * dt;
-        const nz = v.z + Math.cos(v.heading) * v.speed * dt;
-        const resolved = this.resolveCircleCollisions(nx, nz, 1.35);
-        if (resolved.hit) {
-          v.heading += Math.PI * 0.65;
-          v.speed *= 0.4;
+        v.x += Math.sin(v.heading) * v.speed * dt;
+        v.z += Math.cos(v.heading) * v.speed * dt;
+        const bodyRes = this.resolveVehicleWorldCollisions(v);
+        if (bodyRes.hit) {
+          v.heading += v.isPolice ? Math.PI * 0.35 : Math.PI * 0.65;
+          v.speed *= 0.35;
         }
-        v.x = resolved.x;
-        v.z = resolved.z;
 
         v.wheelSpin += (v.speed / 0.38) * dt;
         v.rig.wheels.forEach((w) => (w.rotation.x = v.wheelSpin));
       }
+    }
 
-      // Vehicle-to-Player collision
-      if (this.activeVehicle) {
-        const pCar = this.activeVehicle;
-        const dx = pCar.x - v.x;
-        const dz = pCar.z - v.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist < 2.9 && dist > 0.01) {
-          const push = (2.9 - dist) * 0.5;
-          const nx = dx / dist;
-          const nz = dz / dist;
-          pCar.x += nx * push;
-          pCar.z += nz * push;
-          v.x -= nx * push;
-          v.z -= nz * push;
+    // Full Pairwise Vehicle-to-Vehicle Collisions (Player Car vs Traffic/Police/Parked, AND Traffic vs Traffic/Parked)
+    const vCount = this.vehicles.length;
+    for (let i = 0; i < vCount; i++) {
+      const a = this.vehicles[i];
+      for (let j = i + 1; j < vCount; j++) {
+        const b = this.vehicles[j];
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        // Quick broadphase reject
+        if (dx * dx + dz * dz > 22) continue;
 
-          const relSpeed = Math.abs(pCar.speed) + Math.abs(v.speed);
-          if (relSpeed > 9 && v.stunTimer <= 0) {
-            this.sound.playImpact(Math.min(1, relSpeed / 36));
-            v.stunTimer = 1.1;
-            pCar.speed *= 0.55;
-            if (v.isPolice) {
-              this.raiseWanted(1, 'صدمت دورية الشرطة!');
+        const col = this.resolveVehiclePairCollision(a, b);
+        if (col.hit) {
+          const relSpeed = Math.abs(a.speed) + Math.abs(b.speed);
+          if (relSpeed > 6.5) {
+            const distFromPlayer = Math.hypot(
+              (a.x + b.x) * 0.5 - this.playerX,
+              (a.z + b.z) * 0.5 - this.playerZ
+            );
+            if (distFromPlayer < 38) {
+              this.sound.playImpact(Math.min(1, relSpeed / 34));
+            }
+
+            if (a.stunTimer <= 0 || b.stunTimer <= 0) {
+              if (a !== this.activeVehicle) a.stunTimer = 0.85;
+              if (b !== this.activeVehicle) b.stunTimer = 0.85;
+
+              const avg = (a.speed - b.speed) * 0.35;
+              a.speed = a.speed * 0.52 - avg * 0.25;
+              b.speed = b.speed * 0.52 + avg * 0.25;
+
+              if (a === this.activeVehicle && b.isPolice) {
+                this.raiseWanted(1, 'صدمت دورية الشرطة!');
+              } else if (b === this.activeVehicle && a.isPolice) {
+                this.raiseWanted(1, 'صدمت دورية الشرطة!');
+              }
+            }
+          } else {
+            // Low-speed traffic bump: steer slightly to pass
+            if (a !== this.activeVehicle && a.aiDriven) {
+              a.speed *= 0.85;
+            }
+            if (b !== this.activeVehicle && b.aiDriven) {
+              b.speed *= 0.85;
             }
           }
         }
-      } else if (v.isPolice && this.wantedLevel > 0) {
-        // Police hitting player on foot damages player
-        const dist = Math.hypot(this.playerX - v.x, this.playerZ - v.z);
-        if (dist < 2.2 && Math.abs(v.speed) > 5) {
-          this.damagePlayer(18);
-          v.stunTimer = 1.5;
-        }
       }
+    }
 
+    // Sync final transforms after pairwise collision resolution
+    for (const v of this.vehicles) {
+      if (v === this.activeVehicle) {
+        this.playerX = v.x;
+        this.playerZ = v.z;
+      }
       v.rig.group.position.set(v.x, v.y, v.z);
       v.rig.group.rotation.y = v.heading;
     }
   }
 
   private updatePedestrians(dt: number): void {
-    for (const ped of this.peds) {
+    const pedCount = this.peds.length;
+
+    for (let i = 0; i < pedCount; i++) {
+      const ped = this.peds[i];
       if (ped.scaredTimer > 0) {
         ped.scaredTimer = Math.max(0, ped.scaredTimer - dt);
       }
@@ -1998,6 +2063,9 @@ export class GameEngine {
         ped.z += ped.vz * dt;
         ped.vx *= Math.exp(-5 * dt);
         ped.vz *= Math.exp(-5 * dt);
+        const knockWall = this.resolveCircleCollisions(ped.x, ped.z, 0.36);
+        ped.x = knockWall.x;
+        ped.z = knockWall.z;
         ped.rig.group.rotation.x = -Math.PI * 0.45;
         ped.rig.group.position.set(ped.x, 0.35, ped.z);
         if (ped.externalNpc) {
@@ -2031,16 +2099,42 @@ export class GameEngine {
         ped.heading = ped.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
       }
 
-      // Check if player's vehicle bumps pedestrian
-      if (this.activeVehicle && Math.abs(this.activeVehicle.speed) > 7) {
-        const dist = Math.hypot(ped.x - this.activeVehicle.x, ped.z - this.activeVehicle.z);
-        if (dist < 1.9) {
-          ped.knockTimer = 3.0;
-          ped.scaredTimer = 8.0;
-          ped.vx = Math.sin(this.activeVehicle.heading) * 10;
-          ped.vz = Math.cos(this.activeVehicle.heading) * 10;
-          this.sound.playImpact(0.6);
-          this.raiseWanted(1, 'مخالفة مرورية! انتبه للمشاة');
+      // Pedestrian vs Buildings, Trees, Poles, Hydrants, Benches & Fountains
+      const pedWall = this.resolveCircleCollisions(ped.x, ped.z, 0.36);
+      ped.x = pedWall.x;
+      ped.z = pedWall.z;
+      if (pedWall.hit) {
+        ped.dir = (ped.dir * -1) as 1 | -1;
+      }
+
+      // Pedestrian vs ALL Vehicles (Player Car, AI Traffic, Police & Parked Cars)
+      for (const v of this.vehicles) {
+        const dx = ped.x - v.x;
+        const dz = ped.z - v.z;
+        if (dx * dx + dz * dz > 12) continue;
+
+        const vSpeed = Math.abs(v.speed);
+        const hitV = this.resolvePointAgainstVehicle(ped.x, ped.z, 0.36, v);
+        if (hitV.hit) {
+          ped.x = hitV.x;
+          ped.z = hitV.z;
+          if (vSpeed > 5.2) {
+            ped.knockTimer = 2.8;
+            ped.scaredTimer = 8.0;
+            const fwdSign = v.speed >= 0 ? 1 : -1;
+            ped.vx = Math.sin(v.heading) * 9.5 * fwdSign + hitV.nx * 3.0;
+            ped.vz = Math.cos(v.heading) * 9.5 * fwdSign + hitV.nz * 3.0;
+            if (distToPlayer < 40) {
+              this.sound.playImpact(0.55);
+            }
+            if (v === this.activeVehicle) {
+              this.raiseWanted(1, 'مخالفة مرورية! انتبه للمشاة');
+            }
+            break;
+          } else {
+            // Walk around parked or slow vehicle
+            ped.dir = (ped.dir * -1) as 1 | -1;
+          }
         }
       }
 
@@ -2064,9 +2158,36 @@ export class GameEngine {
         ped.rig.leftArm.rotation.x = -swing * 0.7;
         ped.rig.rightArm.rotation.x = swing * 0.7;
       }
+    }
 
-      ped.rig.group.position.set(ped.x, ped.y, ped.z);
-      ped.rig.group.rotation.y = ped.heading;
+    // Pedestrian-to-Pedestrian separation
+    for (let i = 0; i < pedCount; i++) {
+      const a = this.peds[i];
+      if (a.knockTimer > 0) continue;
+      for (let j = i + 1; j < pedCount; j++) {
+        const b = this.peds[j];
+        if (b.knockTimer > 0) continue;
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = 0.72;
+        if (distSq < minDist * minDist && distSq > 0.0001) {
+          const dist = Math.sqrt(distSq);
+          const push = (minDist - dist) * 0.5;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          if (!a.inConversation) {
+            a.x += nx * push;
+            a.z += nz * push;
+          }
+          if (!b.inConversation) {
+            b.x -= nx * push;
+            b.z -= nz * push;
+          }
+        }
+      }
+      a.rig.group.position.set(a.x, a.y, a.z);
+      a.rig.group.rotation.y = a.heading;
     }
   }
 
@@ -2176,6 +2297,107 @@ export class GameEngine {
     this.saveProgress();
   }
 
+  private resolvePointAgainstVehicle(
+    px: number,
+    pz: number,
+    pRadius: number,
+    v: VehicleActor
+  ): { x: number; z: number; hit: boolean; nx: number; nz: number } {
+    let rx = px;
+    let rz = pz;
+    let hit = false;
+    let lastNx = 0;
+    let lastNz = 0;
+
+    const fx = Math.sin(v.heading);
+    const fz = Math.cos(v.heading);
+    const bodyR = Math.max(0.88, v.rig.width * 0.48);
+    const minDist = pRadius + bodyR;
+    const minDistSq = minDist * minDist;
+    const offsets = [-1.05, 1.05];
+
+    for (const off of offsets) {
+      const cx = v.x + fx * off;
+      const cz = v.z + fz * off;
+      const dx = rx - cx;
+      const dz = rz - cz;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < minDistSq) {
+        hit = true;
+        const dist = Math.sqrt(distSq);
+        const nx = dist > 0.0001 ? dx / dist : 1;
+        const nz = dist > 0.0001 ? dz / dist : 0;
+        const overlap = minDist - dist;
+        rx += nx * overlap;
+        rz += nz * overlap;
+        lastNx = nx;
+        lastNz = nz;
+      }
+    }
+
+    return { x: rx, z: rz, hit, nx: lastNx, nz: lastNz };
+  }
+
+  private resolveVehicleWorldCollisions(v: VehicleActor): { hit: boolean } {
+    let anyHit = false;
+    const fx = Math.sin(v.heading);
+    const fz = Math.cos(v.heading);
+    const bodyR = Math.max(0.92, v.rig.width * 0.48);
+    const offsets = [1.05, -1.05];
+
+    for (const off of offsets) {
+      const cx = v.x + fx * off;
+      const cz = v.z + fz * off;
+      const res = this.resolveCircleCollisions(cx, cz, bodyR);
+      if (res.hit) {
+        anyHit = true;
+        v.x += res.x - cx;
+        v.z += res.z - cz;
+      }
+    }
+
+    return { hit: anyHit };
+  }
+
+  private resolveVehiclePairCollision(a: VehicleActor, b: VehicleActor): { hit: boolean } {
+    const afx = Math.sin(a.heading);
+    const afz = Math.cos(a.heading);
+    const bfx = Math.sin(b.heading);
+    const bfz = Math.cos(b.heading);
+    const ar = Math.max(0.92, a.rig.width * 0.48);
+    const br = Math.max(0.92, b.rig.width * 0.48);
+    const minDist = ar + br;
+    const minDistSq = minDist * minDist;
+
+    let hit = false;
+    const offsets = [1.05, -1.05];
+
+    for (const oa of offsets) {
+      for (const ob of offsets) {
+        const ax = a.x + afx * oa;
+        const az = a.z + afz * oa;
+        const bx = b.x + bfx * ob;
+        const bz = b.z + bfz * ob;
+        const dx = ax - bx;
+        const dz = az - bz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < minDistSq && distSq > 0.0001) {
+          hit = true;
+          const dist = Math.sqrt(distSq);
+          const overlap = (minDist - dist) * 0.5;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          a.x += nx * overlap;
+          a.z += nz * overlap;
+          b.x -= nx * overlap;
+          b.z -= nz * overlap;
+        }
+      }
+    }
+
+    return { hit };
+  }
+
   private resolveCircleCollisions(
     x: number,
     z: number,
@@ -2201,6 +2423,7 @@ export class GameEngine {
       hit = true;
     }
 
+    // 1. Buildings & Bus Stop Shelters (AABBs)
     for (const b of this.world.buildings) {
       const closestX = THREE.MathUtils.clamp(rx, b.minX, b.maxX);
       const closestZ = THREE.MathUtils.clamp(rz, b.minZ, b.maxZ);
@@ -2225,6 +2448,28 @@ export class GameEngine {
           else if (minD === dRight) rx = b.maxX + radius;
           else if (minD === dTop) rz = b.minZ - radius;
           else rz = b.maxZ + radius;
+        }
+      }
+    }
+
+    // 2. City Props (Trees, Streetlights, Traffic Lights, Hydrants, Benches, Fountains)
+    for (const p of this.world.props) {
+      if (p.benchId && this.activeBench?.id === p.benchId) {
+        continue;
+      }
+      const dx = rx - p.x;
+      const dz = rz - p.z;
+      const minDist = radius + p.radius;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < minDist * minDist) {
+        hit = true;
+        const dist = Math.sqrt(distSq);
+        if (dist > 0.0001) {
+          const overlap = minDist - dist;
+          rx += (dx / dist) * overlap;
+          rz += (dz / dist) * overlap;
+        } else {
+          rx += minDist;
         }
       }
     }

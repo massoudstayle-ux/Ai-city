@@ -33,6 +33,14 @@ export interface RampCollider {
   rotationY: number;
 }
 
+export interface CircleCollider {
+  x: number;
+  z: number;
+  radius: number;
+  kind: 'tree' | 'pole' | 'hydrant' | 'bench' | 'fountain';
+  benchId?: string;
+}
+
 export interface MinimapEntity {
   x: number;
   z: number;

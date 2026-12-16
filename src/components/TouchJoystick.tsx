@@ -11,12 +11,11 @@ export const TouchJoystick: React.FC<TouchJoystickProps> = ({ inVehicle, onChang
   const [knobOffset, setKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [active, setActive] = useState(false);
 
-  const maxRadius = 46;
-
   const updateStick = (clientX: number, clientY: number) => {
     const el = baseRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    const maxRadius = Math.max(28, Math.min(46, rect.width * 0.34));
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
 
@@ -69,7 +68,7 @@ export const TouchJoystick: React.FC<TouchJoystickProps> = ({ inVehicle, onChang
       onPointerUp={releaseStick}
       onPointerCancel={releaseStick}
       aria-label={inVehicle ? 'عصا توجيه السيارة' : 'عصا التحكم بالحركة'}
-      className="touch-none-strict relative flex h-32 w-32 sm:h-36 sm:w-36 items-center justify-center rounded-full border-2 border-white/25 bg-[#0c121e]/75 shadow-xl"
+      className="landscape-joystick touch-none-strict relative flex h-32 w-32 sm:h-36 sm:w-36 items-center justify-center rounded-full border-2 border-white/25 bg-[#0c121e]/75 shadow-xl"
     >
       {/* Subtle crosshairs */}
       <div className="pointer-events-none absolute inset-3 rounded-full border border-white/10" />
@@ -92,7 +91,7 @@ export const TouchJoystick: React.FC<TouchJoystickProps> = ({ inVehicle, onChang
           transform: `translate3d(${knobOffset.x}px, ${knobOffset.y}px, 0)`,
           transition: active ? 'none' : 'transform 140ms cubic-bezier(0.16, 1, 0.3, 1)',
         }}
-        className={`pointer-events-none flex h-14 w-14 items-center justify-center rounded-full border-2 shadow-lg ${
+        className={`landscape-joystick-knob pointer-events-none flex h-14 w-14 items-center justify-center rounded-full border-2 shadow-lg ${
           active
             ? 'border-amber-400 bg-amber-500/90 text-slate-950'
             : 'border-white/40 bg-slate-200/85 text-slate-900'

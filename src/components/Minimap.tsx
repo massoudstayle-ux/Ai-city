@@ -148,7 +148,7 @@ export const Minimap: React.FC<MinimapProps> = ({
   }, [playerX, playerZ, playerHeading, entities, wantedLevel]);
 
   return (
-    <div className="pointer-events-none relative h-[108px] w-[108px] sm:h-[128px] sm:w-[128px] rounded-full bg-[#0b1220]/90 shadow-lg">
+    <div className="landscape-minimap pointer-events-none relative h-[104px] w-[104px] sm:h-[124px] sm:w-[124px] shrink-0 rounded-full bg-[#0b1220]/90 shadow-lg">
       <canvas
         ref={canvasRef}
         width={128}

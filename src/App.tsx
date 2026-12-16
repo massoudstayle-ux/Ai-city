@@ -185,11 +185,11 @@ export default function App() {
 
       {/* Active Gameplay HUD */}
       {hud.started && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 sm:p-5">
+        <div className="hud-safe-pad pointer-events-none absolute inset-0 z-20 flex flex-col justify-between sm:p-4">
           {/* Top Bar: Minimap (Left) & Stats + Controls (Right) */}
-          <div className="flex items-start justify-between gap-3">
-            {/* Top-Left: Minimap + Mission Info */}
-            <div className="flex flex-col items-start gap-2">
+          <div className="flex items-start justify-between gap-2">
+            {/* Top-Left: Minimap + Mission Info (sits beside minimap in short landscape) */}
+            <div className="landscape-top-left flex flex-col items-start gap-1.5">
               <Minimap
                 playerX={hud.playerX}
                 playerZ={hud.playerZ}
@@ -197,45 +197,47 @@ export default function App() {
                 entities={hud.minimapEntities}
                 wantedLevel={hud.wantedLevel}
               />
-              <div className="rounded-lg border border-white/15 bg-[#0c121e]/85 px-2.5 py-1 text-[11px] font-semibold text-slate-200 shadow">
-                {hud.districtName}
-              </div>
-              {hud.mission && (
-                <div
-                  dir="rtl"
-                  className="max-w-[210px] rounded-xl border border-amber-400/35 bg-[#0c121e]/88 px-3 py-2 text-right shadow-lg"
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
-                    <Navigation className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{hud.mission.title}</span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-300 font-display-num">
-                    <span>{missionDist}m</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{Math.max(0, Math.ceil(hud.mission.timeLeft))}s</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-emerald-400">+${hud.mission.reward}</span>
-                  </div>
+              <div className="flex flex-col items-start gap-1">
+                <div className="rounded-lg border border-white/15 bg-[#0c121e]/85 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-slate-200 shadow">
+                  {hud.districtName}
                 </div>
-              )}
+                {hud.mission && (
+                  <div
+                    dir="rtl"
+                    className="max-w-[185px] sm:max-w-[210px] rounded-xl border border-amber-400/35 bg-[#0c121e]/88 px-2.5 py-1.5 text-right shadow-lg"
+                  >
+                    <div className="flex items-center gap-1 text-[11px] sm:text-xs font-bold text-amber-300">
+                      <Navigation className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{hud.mission.title}</span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[10px] sm:text-[11px] text-slate-300 font-display-num">
+                      <span>{missionDist}m</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{Math.max(0, Math.ceil(hud.mission.timeLeft))}s</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-emerald-400">+${hud.mission.reward}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Top-Right: Cash, Health, Wanted Stars & Utility Buttons */}
-            <div className="flex flex-col items-end gap-2">
-              <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
                 <button
                   type="button"
                   onClick={() => engineRef.current?.cycleTimePreset()}
                   aria-label="تبديل الوقت (نهار / غروب / ليل)"
                   title="الوقت"
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-amber-300 hover:bg-[#172033] active:scale-95 transition-transform"
+                  className="landscape-util-btn flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-amber-300 hover:bg-[#172033] active:scale-95 transition-transform"
                 >
                   {hud.effectivePhase === 'night' ? (
-                    <Moon className="h-5 w-5 text-sky-300" />
+                    <Moon className="h-4 w-4 sm:h-5 sm:w-5 text-sky-300" />
                   ) : hud.effectivePhase === 'sunset' ? (
-                    <Sunset className="h-5 w-5 text-orange-400" />
+                    <Sunset className="h-4 w-4 sm:h-5 sm:w-5 text-orange-400" />
                   ) : (
-                    <Sun className="h-5 w-5 text-amber-300" />
+                    <Sun className="h-4 w-4 sm:h-5 sm:w-5 text-amber-300" />
                   )}
                 </button>
                 <button
@@ -243,56 +245,67 @@ export default function App() {
                   onClick={() => engineRef.current?.cycleWeatherPreset()}
                   aria-label="تبديل الطقس (صافي / ضباب / مطر / عاصفة)"
                   title="الطقس"
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-sky-200 hover:bg-[#172033] active:scale-95 transition-transform"
+                  className="landscape-util-btn flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-sky-200 hover:bg-[#172033] active:scale-95 transition-transform"
                 >
                   {hud.effectiveWeather === 'storm' ? (
-                    <CloudLightning className="h-5 w-5 text-amber-300" />
+                    <CloudLightning className="h-4 w-4 sm:h-5 sm:w-5 text-amber-300" />
                   ) : hud.effectiveWeather === 'rain' ? (
-                    <CloudRain className="h-5 w-5 text-sky-400" />
+                    <CloudRain className="h-4 w-4 sm:h-5 sm:w-5 text-sky-400" />
                   ) : hud.effectiveWeather === 'fog' ? (
-                    <CloudFog className="h-5 w-5 text-slate-300" />
+                    <CloudFog className="h-4 w-4 sm:h-5 sm:w-5 text-slate-300" />
                   ) : (
-                    <Sun className="h-5 w-5 text-emerald-300" />
+                    <Sun className="h-4 w-4 sm:h-5 sm:w-5 text-emerald-300" />
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => engineRef.current?.cycleCameraMode()}
                   aria-label="تبديل الكاميرا"
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                  className="landscape-util-btn flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
                 >
-                  <Camera className="h-5 w-5" />
+                  <Camera className="h-4 w-4 sm:h-5 sm:w-5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => engineRef.current?.toggleMute()}
                   aria-label={hud.muted ? 'تشغيل الصوت' : 'كتم الصوت'}
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                  className="landscape-util-btn flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
                 >
-                  {hud.muted ? <VolumeX className="h-5 w-5 text-rose-400" /> : <Volume2 className="h-5 w-5" />}
+                  {hud.muted ? <VolumeX className="h-4 w-4 sm:h-5 sm:w-5 text-rose-400" /> : <Volume2 className="h-4 w-4 sm:h-5 sm:w-5" />}
                 </button>
                 <button
                   type="button"
                   onClick={() => engineRef.current?.togglePause()}
                   aria-label="إيقاف مؤقت"
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                  className="landscape-util-btn flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
                 >
-                  <Pause className="h-5 w-5" />
+                  <Pause className="h-4 w-4 sm:h-5 sm:w-5" />
                 </button>
               </div>
 
-              {/* Cash & Health Panel */}
-              <div className="flex flex-col items-end gap-1.5 rounded-xl border border-white/15 bg-[#0c121e]/85 px-3.5 py-2.5 shadow-lg">
-                <div className="font-display-num text-xl sm:text-2xl font-bold tracking-tight text-emerald-400">
-                  ${hud.cash.toLocaleString()}
-                </div>
+              {/* Cash, Health, Stars & Speedometer */}
+              <div className="flex items-center gap-1.5">
+                {hud.inVehicle && (
+                  <div className="flex items-baseline gap-1.5 rounded-xl border border-amber-400/30 bg-[#0c121e]/88 px-2.5 py-1 shadow-lg">
+                    <span className="font-display-num text-base sm:text-xl font-bold text-amber-300">
+                      {hud.speedKmh}
+                    </span>
+                    <span className="text-[10px] font-bold text-slate-300">KM/H</span>
+                  </div>
+                )}
 
-                {/* Health Bar */}
-                <div className="flex items-center gap-2">
-                  <span className="font-display-num text-[11px] font-bold text-slate-300">
-                    {hud.health}%
-                  </span>
-                  <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-slate-800">
+                <div className="flex flex-col items-end gap-1 rounded-xl border border-white/15 bg-[#0c121e]/85 px-2.5 py-1.5 shadow-lg">
+                  <div className="flex items-center gap-2">
+                    <span className="font-display-num text-base sm:text-xl font-bold tracking-tight text-emerald-400">
+                      ${hud.cash.toLocaleString()}
+                    </span>
+                    <span className="font-display-num text-[10px] font-bold text-slate-300">
+                      {hud.health}%
+                    </span>
+                  </div>
+
+                  {/* Health Bar */}
+                  <div className="h-1.5 w-24 sm:w-28 overflow-hidden rounded-full bg-slate-800">
                     <div
                       className={`h-full transition-all duration-150 ${
                         hud.health > 40 ? 'bg-emerald-400' : 'bg-rose-500'
@@ -300,45 +313,33 @@ export default function App() {
                       style={{ width: `${Math.max(0, Math.min(100, hud.health))}%` }}
                     />
                   </div>
-                </div>
 
-                {/* Wanted Stars */}
-                {hud.wantedLevel > 0 && (
-                  <div className="flex items-center gap-1 pt-0.5" aria-label={`مستوى المطاردة ${hud.wantedLevel}`}>
-                    {[1, 2, 3, 4, 5].map((star) => (
-                      <Star
-                        key={star}
-                        className={`h-4 w-4 ${
-                          star <= hud.wantedLevel
-                            ? 'fill-amber-400 text-amber-400'
-                            : 'text-slate-600'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                )}
+                  {/* Wanted Stars */}
+                  {hud.wantedLevel > 0 && (
+                    <div className="flex items-center gap-0.5" aria-label={`مستوى المطاردة ${hud.wantedLevel}`}>
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <Star
+                          key={star}
+                          className={`h-3.5 w-3.5 ${
+                            star <= hud.wantedLevel
+                              ? 'fill-amber-400 text-amber-400'
+                              : 'text-slate-600'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-
-              {/* Vehicle Speedometer */}
-              {hud.inVehicle && (
-                <div className="flex items-baseline gap-2 rounded-xl border border-amber-400/30 bg-[#0c121e]/88 px-3.5 py-1.5 shadow-lg">
-                  <span className="font-display-num text-2xl font-bold text-amber-300">
-                    {hud.speedKmh}
-                  </span>
-                  <span className="text-[11px] font-bold text-slate-300">KM/H</span>
-                  <span className="text-[11px] text-slate-400">·</span>
-                  <span className="text-xs font-semibold text-slate-200">{hud.currentVehicleLabel}</span>
-                </div>
-              )}
             </div>
           </div>
 
           {/* Center-Top Non-Intrusive Toast Banner */}
           {hud.toastMessage && (
-            <div className="pointer-events-none absolute left-1/2 top-24 sm:top-8 -translate-x-1/2">
+            <div className="pointer-events-none absolute left-1/2 top-2 sm:top-4 -translate-x-1/2">
               <div
                 dir="rtl"
-                className="rounded-xl border border-amber-400/40 bg-[#0c121e]/92 px-4 py-2 text-center text-xs sm:text-sm font-bold text-amber-200 shadow-xl whitespace-nowrap"
+                className="rounded-xl border border-amber-400/40 bg-[#0c121e]/92 px-3 py-1.5 text-center text-[11px] sm:text-sm font-bold text-amber-200 shadow-xl whitespace-nowrap"
               >
                 {hud.toastMessage}
               </div>
@@ -347,7 +348,7 @@ export default function App() {
 
           {/* Bottom Controls: Left Virtual Joystick + Right Action Buttons */}
           {!hud.activeNpcChat && (
-            <div className="flex items-end justify-between pb-2 sm:pb-3">
+            <div className="flex items-end justify-between pb-0.5 sm:pb-2">
               <div className="pointer-events-auto">
                 <TouchJoystick
                   inVehicle={hud.inVehicle}
@@ -465,15 +466,15 @@ export default function App() {
       {hud.assetsReady && !hud.started && (
         <div
           dir="rtl"
-          className="pointer-events-none absolute inset-0 z-30 flex flex-col justify-between p-4 sm:p-6"
+          className="hud-safe-pad pointer-events-none absolute inset-0 z-30 flex flex-col justify-between gap-2 sm:p-5"
         >
           {/* Top-Right Compact Title Badge */}
-          <div className="flex items-start justify-between gap-3">
-            <div className="rounded-xl border border-white/15 bg-[#0d1424]/85 px-3.5 py-2 shadow-lg">
-              <h1 className="text-lg sm:text-xl font-extrabold text-white">
+          <div className="flex items-start justify-between gap-2">
+            <div className="rounded-xl border border-white/15 bg-[#0d1424]/85 px-3 py-1.5 shadow-lg">
+              <h1 className="text-base sm:text-xl font-extrabold text-white">
                 ميدان 3D · Midan City
               </h1>
-              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-300">
+              <div className="mt-0.5 flex items-center gap-2 text-[10px] sm:text-[11px] text-slate-300">
                 <span>المهام: {hud.missionsCompleted}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-display-num text-emerald-400 font-bold">
@@ -484,40 +485,40 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+            <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
               <PWAInstallButton />
               <button
                 type="button"
                 onClick={() => engineRef.current?.toggleTitleZoomFace()}
-                className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-lg active:scale-95 transition-transform ${
+                className={`flex h-9 sm:h-11 items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-[11px] sm:text-xs font-bold shadow-lg active:scale-95 transition-transform ${
                   hud.titleZoomFace
                     ? 'border-sky-400 bg-sky-500 text-slate-950'
                     : 'border-white/20 bg-[#0d1424]/88 text-slate-100 hover:bg-[#172033]'
                 }`}
               >
-                <User className="h-4 w-4" />
+                <User className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                 <span>{hud.titleZoomFace ? 'الجسم كامل' : 'تقريب للوجه'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => engineRef.current?.toggleShowRig()}
-                className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-lg active:scale-95 transition-transform ${
+                className={`flex h-9 sm:h-11 items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-[11px] sm:text-xs font-bold shadow-lg active:scale-95 transition-transform ${
                   hud.showRig
                     ? 'border-amber-400 bg-amber-500 text-slate-950'
                     : 'border-white/20 bg-[#0d1424]/88 text-slate-100 hover:bg-[#172033]'
                 }`}
               >
-                <Bone className="h-4 w-4" />
+                <Bone className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                 <span>{hud.showRig ? 'إخفاء Rig' : 'عرض Rig'}</span>
               </button>
             </div>
           </div>
 
           {/* Bottom Dock: Animation Preview Strip + Play CTA */}
-          <div className="pointer-events-auto mx-auto w-full max-w-lg rounded-2xl border border-white/15 bg-[#0d1424]/92 p-4 shadow-2xl">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-bold text-amber-300">معاينة حركات الشخصية (Rig)</span>
+          <div className="pointer-events-auto mx-auto w-full max-w-lg rounded-2xl border border-white/15 bg-[#0d1424]/92 p-2.5 sm:p-4 shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-[11px] sm:text-xs font-bold text-amber-300">معاينة حركات الشخصية (Rig)</span>
               <div className="flex flex-wrap items-center gap-1">
                 {(
                   [
@@ -533,7 +534,7 @@ export default function App() {
                     key={key}
                     type="button"
                     onClick={() => engineRef.current?.setPreviewAnim(key)}
-                    className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                    className={`rounded-lg px-2 py-1 text-[11px] sm:text-xs font-bold transition-colors ${
                       hud.previewAnim === key
                         ? 'bg-amber-500 text-slate-950'
                         : 'bg-slate-800/90 text-slate-200 hover:bg-slate-700'
@@ -545,18 +546,18 @@ export default function App() {
               </div>
             </div>
 
-            <div className="mt-3 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="mt-2 sm:mt-3 flex flex-row items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => engineRef.current?.startGame()}
-                className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-6 text-base font-extrabold text-slate-950 shadow-lg hover:bg-amber-400 active:scale-[0.98] transition-all"
+                className="flex h-10 sm:h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 text-sm sm:text-base font-extrabold text-slate-950 shadow-lg hover:bg-amber-400 active:scale-[0.98] transition-all"
               >
-                <Play className="h-5 w-5 fill-slate-950" />
+                <Play className="h-4 w-4 sm:h-5 sm:w-5 fill-slate-950" />
                 <span>ابدأ اللعب</span>
               </button>
-              <div className="flex items-center justify-center gap-2 text-[11px] text-slate-300 sm:text-right">
+              <div className="hidden sm:flex items-center justify-center gap-1.5 text-[11px] text-slate-300">
                 <Trophy className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>جويستيك باليسار · أزرار حركة وقيادة باليمين</span>
+                <span>جويستيك باليسار · أزرار باليمين</span>
               </div>
             </div>
           </div>
@@ -567,16 +568,16 @@ export default function App() {
       {hud.started && hud.paused && (
         <div
           dir="rtl"
-          className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-3"
         >
-          <div className="w-full max-w-xs rounded-2xl border border-white/15 bg-[#0d1424] p-6 text-center shadow-2xl">
-            <h2 className="text-2xl font-extrabold text-white">إيقاف مؤقت</h2>
-            <p className="mt-1 text-xs text-slate-400">{hud.districtName}</p>
-            <div className="mt-5 flex flex-col gap-2.5">
+          <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/15 bg-[#0d1424] p-4 sm:p-6 text-center shadow-2xl">
+            <h2 className="text-xl sm:text-2xl font-extrabold text-white">إيقاف مؤقت</h2>
+            <p className="mt-0.5 text-xs text-slate-400">{hud.districtName}</p>
+            <div className="landscape-pause-grid mt-4 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={() => engineRef.current?.togglePause()}
-                className="flex h-12 items-center justify-center gap-2 rounded-xl bg-amber-500 font-extrabold text-slate-950 active:scale-[0.98]"
+                className="flex h-11 items-center justify-center gap-2 rounded-xl bg-amber-500 text-sm font-extrabold text-slate-950 active:scale-[0.98]"
               >
                 <Play className="h-4 w-4 fill-slate-950" />
                 <span>متابعة اللعب</span>
@@ -584,7 +585,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.cycleTimePreset()}
-                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+                className="flex h-11 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 text-xs sm:text-sm font-bold text-slate-100 active:scale-[0.98]"
               >
                 <Sun className="h-4 w-4 text-amber-300" />
                 <span>
@@ -601,7 +602,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.cycleWeatherPreset()}
-                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+                className="flex h-11 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 text-xs sm:text-sm font-bold text-slate-100 active:scale-[0.98]"
               >
                 <CloudRain className="h-4 w-4 text-sky-400" />
                 <span>
@@ -620,15 +621,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.toggleShowRig()}
-                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+                className="flex h-11 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 text-xs sm:text-sm font-bold text-slate-100 active:scale-[0.98]"
               >
                 <Bone className="h-4 w-4" />
-                <span>{hud.showRig ? 'إخفاء الهيكل العظمي (Rig)' : 'عرض الهيكل العظمي (Rig)'}</span>
+                <span>{hud.showRig ? 'إخفاء Rig' : 'عرض Rig'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => engineRef.current?.toggleMute()}
-                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+                className="flex h-11 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 text-xs sm:text-sm font-bold text-slate-100 active:scale-[0.98]"
               >
                 {hud.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
                 <span>{hud.muted ? 'تشغيل الصوت' : 'كتم الصوت'}</span>

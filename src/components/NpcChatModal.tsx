@@ -7,6 +7,7 @@ import {
   Volume2,
   Square,
   AudioLines,
+  Link2,
 } from 'lucide-react';
 import { NpcChatTarget } from '../game/types';
 
@@ -32,6 +33,9 @@ interface NpcChatModalProps {
 const BUILD_API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
   .trim()
   .replace(/\/+$/, '');
+
+const EMBEDDED_SERVER_URL =
+  'https://ais-pre-qlinvmjffwefj23pb6bhgt-303318496773.europe-west2.run.app';
 
 const SERVER_URL_STORAGE_KEY = 'midan_server_url_v1';
 
@@ -101,12 +105,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [serverBaseUrl, setServerBaseUrl] = useState<string>(
-    () => BUILD_API_BASE || readStoredServerUrl()
-  );
+  const nativeApk = isRunningInNativeApk();
+  const initialServerUrl =
+    BUILD_API_BASE || readStoredServerUrl() || (nativeApk ? EMBEDDED_SERVER_URL : '');
+
+  const [serverBaseUrl, setServerBaseUrl] = useState<string>(initialServerUrl);
   const [showServerSetup, setShowServerSetup] = useState(false);
   const [serverInput, setServerInput] = useState<string>(
-    () => BUILD_API_BASE || readStoredServerUrl()
+    initialServerUrl || EMBEDDED_SERVER_URL
   );
   const [testingServer, setTestingServer] = useState(false);
 
@@ -315,11 +321,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
 
       if (!data) {
-        setErrorMsg(
-          isRunningInNativeApk()
-            ? 'تعذر الوصول إلى خادم AI من التطبيق. تأكد من نشر الخادم وضبط API_BASE_URL.'
-            : 'Invalid server response from AI voice service.'
-        );
+        if (nativeApk) {
+          setShowServerSetup(true);
+          setErrorMsg(
+            'الرابط المضمن يتطلب تسجيل دخول Google من الهاتف. انشر المشروع على Render أو Cloud Run (وصول عام) ثم الصق الرابط واضغط ربط.'
+          );
+        } else {
+          setErrorMsg('Invalid server response from AI voice service.');
+        }
         return;
       }
 
@@ -345,9 +354,12 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       playAudioUrl(blobUrl);
     } catch {
       if (mountedRef.current && requestSeqRef.current === seq) {
+        if (nativeApk) {
+          setShowServerSetup(true);
+        }
         setErrorMsg(
-          isRunningInNativeApk()
-            ? 'تعذر الاتصال بخادم AI من APK. تحقق من الإنترنت ورابط الخادم المنشور.'
+          nativeApk
+            ? 'تعذر الاتصال بخادم AI من APK. تحقق من الإنترنت أو الصق رابط خادمك العام (Render / Cloud Run).'
             : 'Network error while contacting Gemini voice service.'
         );
       }
@@ -424,9 +436,9 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
           onClose();
         }
       }}
-      className="pointer-events-auto absolute inset-x-0 bottom-2.5 z-30 flex justify-center px-3"
+      className="pointer-events-auto absolute inset-x-0 bottom-1.5 sm:bottom-2.5 z-30 flex justify-center px-2 sm:px-3"
     >
-      <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0c1322]/95 shadow-2xl">
+      <div className="max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/15 bg-[#0c1322]/95 shadow-2xl">
         {/* Compact Top Header Strip */}
         <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -467,6 +479,22 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {nativeApk && (
+              <button
+                type="button"
+                onClick={() => setShowServerSetup((prev) => !prev)}
+                aria-label="رابط الخادم"
+                title="رابط خادم الذكاء الاصطناعي"
+                className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-[10px] font-bold transition-colors ${
+                  showServerSetup
+                    ? 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-white/15 bg-slate-800/80 text-amber-300 hover:bg-slate-700'
+                }`}
+              >
+                <Link2 className="h-3 w-3" />
+                <span>AI Link</span>
+              </button>
+            )}
             {lastAudioUrl && (
               <button
                 type="button"
@@ -525,7 +553,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
                 <span>{errorMsg}</span>
               </div>
-              {isRunningInNativeApk() && (
+              {nativeApk && (
                 <button
                   type="button"
                   onClick={() => setShowServerSetup((prev) => !prev)}
@@ -535,30 +563,39 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                 </button>
               )}
             </div>
+          </div>
+        )}
 
-            {showServerSetup && (
-              <form
-                dir="ltr"
-                onSubmit={(e) => void handleSaveServerUrl(e)}
-                className="flex items-center gap-1.5 pt-0.5"
+        {/* Embedded Server URL Bar (Always openable via AI Link in APK or on error) */}
+        {showServerSetup && (
+          <div
+            dir="rtl"
+            className="border-b border-amber-400/25 bg-slate-900/95 px-3 py-2 text-right"
+          >
+            <div className="mb-1 text-[10px] font-semibold text-amber-200">
+              رابط خادم الذكاء الاصطناعي (مضمّن افتراضياً · يمكنك استبداله برابط Render أو Cloud Run):
+            </div>
+            <form
+              dir="ltr"
+              onSubmit={(e) => void handleSaveServerUrl(e)}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                type="url"
+                value={serverInput}
+                disabled={testingServer}
+                onChange={(e) => setServerInput(e.target.value)}
+                placeholder={EMBEDDED_SERVER_URL}
+                className="h-7 flex-1 rounded-lg border border-white/20 bg-slate-950/90 px-2 text-[11px] text-white placeholder:text-slate-400 focus:border-amber-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={testingServer || !serverInput.trim()}
+                className="flex h-7 shrink-0 items-center justify-center rounded-lg bg-amber-500 px-2.5 text-[11px] font-bold text-slate-950 disabled:opacity-50"
               >
-                <input
-                  type="url"
-                  value={serverInput}
-                  disabled={testingServer}
-                  onChange={(e) => setServerInput(e.target.value)}
-                  placeholder="https://your-deployed-app.run.app"
-                  className="h-7 flex-1 rounded-lg border border-white/20 bg-slate-950/90 px-2 text-[11px] text-white placeholder:text-slate-400 focus:border-amber-400 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={testingServer || !serverInput.trim()}
-                  className="flex h-7 shrink-0 items-center justify-center rounded-lg bg-amber-500 px-2.5 text-[11px] font-bold text-slate-950 disabled:opacity-50"
-                >
-                  {testingServer ? '...' : 'ربط'}
-                </button>
-              </form>
-            )}
+                {testingServer ? '...' : 'ربط'}
+              </button>
+            </form>
           </div>
         )}
 
