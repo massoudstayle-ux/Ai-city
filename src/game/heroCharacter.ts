@@ -587,6 +587,7 @@ export class HeroCharacter {
   private externalHero: LoadedExternalHero | null = null;
   private showRig = false;
   private disposed = false;
+  public readonly readyPromise: Promise<void>;
 
   private actions: Record<ExternalAnimKey, THREE.AnimationAction>;
   private currentBaseState: 'idle' | 'walk' | 'run' | 'jump' | 'crouch' | 'crouchWalk' | 'sit' = 'idle';
@@ -594,7 +595,11 @@ export class HeroCharacter {
   private activeCombatAction: THREE.AnimationAction | null = null;
   private comboStep = 0;
 
-  constructor(shadowTex: THREE.Texture, maxAnisotropy: number) {
+  constructor(
+    shadowTex: THREE.Texture,
+    maxAnisotropy: number,
+    usePhysicalMaterials = true
+  ) {
     this.group = new THREE.Group();
     this.proceduralGroup = new THREE.Group();
     this.group.add(this.proceduralGroup);
@@ -738,36 +743,57 @@ export class HeroCharacter {
     const denimTex = createMotoDenimPbrTextures(maxAnisotropy);
     const hairTex = createHairPbrTextures(maxAnisotropy);
 
-    const faceMat = new THREE.MeshPhysicalMaterial({
-      map: faceTex.map,
-      normalMap: faceTex.normalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
-      roughnessMap: faceTex.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.0,
-      sheen: 0.28,
-      sheenColor: new THREE.Color(0xffbfa3),
-      sheenRoughness: 0.65,
-    });
+    const faceMat = usePhysicalMaterials
+      ? new THREE.MeshPhysicalMaterial({
+          map: faceTex.map,
+          normalMap: faceTex.normalMap,
+          normalScale: new THREE.Vector2(0.45, 0.45),
+          roughnessMap: faceTex.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.0,
+          sheen: 0.28,
+          sheenColor: new THREE.Color(0xffbfa3),
+          sheenRoughness: 0.65,
+        })
+      : new THREE.MeshStandardMaterial({
+          map: faceTex.map,
+          normalMap: faceTex.normalMap,
+          normalScale: new THREE.Vector2(0.4, 0.4),
+          roughnessMap: faceTex.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.0,
+        });
 
-    const skinMat = new THREE.MeshPhysicalMaterial({
-      color: 0xcc8b68,
-      normalMap: faceTex.normalMap,
-      normalScale: new THREE.Vector2(0.18, 0.18),
-      roughness: 0.62,
-      metalness: 0.0,
-      sheen: 0.24,
-      sheenColor: new THREE.Color(0xffbfa3),
-      sheenRoughness: 0.65,
-    });
+    const skinMat = usePhysicalMaterials
+      ? new THREE.MeshPhysicalMaterial({
+          color: 0xcc8b68,
+          normalMap: faceTex.normalMap,
+          normalScale: new THREE.Vector2(0.18, 0.18),
+          roughness: 0.62,
+          metalness: 0.0,
+          sheen: 0.24,
+          sheenColor: new THREE.Color(0xffbfa3),
+          sheenRoughness: 0.65,
+        })
+      : new THREE.MeshStandardMaterial({
+          color: 0xcc8b68,
+          roughness: 0.64,
+          metalness: 0.0,
+        });
 
-    const eyeMat = new THREE.MeshPhysicalMaterial({
-      map: eyeTex,
-      roughness: 0.06,
-      metalness: 0.0,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
-    });
+    const eyeMat = usePhysicalMaterials
+      ? new THREE.MeshPhysicalMaterial({
+          map: eyeTex,
+          roughness: 0.06,
+          metalness: 0.0,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.03,
+        })
+      : new THREE.MeshStandardMaterial({
+          map: eyeTex,
+          roughness: 0.12,
+          metalness: 0.0,
+        });
 
     const hairMat = new THREE.MeshStandardMaterial({
       map: hairTex.map,
@@ -784,17 +810,27 @@ export class HeroCharacter {
       roughness: 0.9,
     });
 
-    const leatherMat = new THREE.MeshPhysicalMaterial({
-      map: leatherTex.map,
-      normalMap: leatherTex.normalMap,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      roughnessMap: leatherTex.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.12,
-      clearcoat: 0.22,
-      clearcoatRoughness: 0.46,
-      side: THREE.DoubleSide,
-    });
+    const leatherMat = usePhysicalMaterials
+      ? new THREE.MeshPhysicalMaterial({
+          map: leatherTex.map,
+          normalMap: leatherTex.normalMap,
+          normalScale: new THREE.Vector2(0.95, 0.95),
+          roughnessMap: leatherTex.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.12,
+          clearcoat: 0.22,
+          clearcoatRoughness: 0.46,
+          side: THREE.DoubleSide,
+        })
+      : new THREE.MeshStandardMaterial({
+          map: leatherTex.map,
+          normalMap: leatherTex.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: leatherTex.roughnessMap,
+          roughness: 0.88,
+          metalness: 0.12,
+          side: THREE.DoubleSide,
+        });
 
     const teeMat = new THREE.MeshStandardMaterial({
       map: teeTex.map,
@@ -1463,7 +1499,7 @@ export class HeroCharacter {
     this.actions.idle.play();
 
     // Load real 3D human GLB + motion-captured movement animations from the internet
-    loadExternalHumanHero(maxAnisotropy)
+    this.readyPromise = loadExternalHumanHero(maxAnisotropy)
       .then((loaded) => {
         if (this.disposed) {
           loaded.mixer.stopAllAction();

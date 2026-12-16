@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Tree } from '@dgreenheck/ez-tree';
 import { BenchSpot } from './types';
 
@@ -82,15 +83,138 @@ interface BuildingTemplate {
   centerZ: number;
 }
 
+export interface CityExternalLoadOptions {
+  isMobile?: boolean;
+  loadGroundPbrMaps?: boolean;
+  onProgress?: (done: number, total: number, label: string) => void;
+}
+
 const buildingTemplateCache = new Map<string, Promise<BuildingTemplate>>();
 const propTemplateCache = new Map<string, Promise<THREE.Group>>();
+
+function normalizeGeometryForMerge(
+  srcGeo: THREE.BufferGeometry,
+  worldMatrix: THREE.Matrix4
+): THREE.BufferGeometry {
+  const cloned = srcGeo.clone();
+  cloned.applyMatrix4(worldMatrix);
+  const nonIndexed = cloned.index ? cloned.toNonIndexed() : cloned;
+  if (nonIndexed !== cloned) {
+    cloned.dispose();
+  }
+
+  if (!nonIndexed.attributes.normal) {
+    nonIndexed.computeVertexNormals();
+  }
+
+  const posAttr = nonIndexed.attributes.position;
+  const normAttr = nonIndexed.attributes.normal;
+  let uvAttr = nonIndexed.attributes.uv;
+  if (!uvAttr && posAttr) {
+    uvAttr = new THREE.BufferAttribute(new Float32Array(posAttr.count * 2), 2);
+  }
+
+  const clean = new THREE.BufferGeometry();
+  clean.setAttribute('position', posAttr);
+  clean.setAttribute('normal', normAttr);
+  if (uvAttr) {
+    clean.setAttribute('uv', uvAttr);
+  }
+  return clean;
+}
+
+function mergeBuildingTemplateMeshes(
+  root: THREE.Group,
+  isGlassTower: boolean,
+  maxAnisotropy: number,
+  isMobile: boolean
+): void {
+  root.updateMatrixWorld(true);
+
+  const buckets = new Map<
+    string,
+    { map: THREE.Texture | null; geos: THREE.BufferGeometry[] }
+  >();
+  const oldMaterials = new Set<THREE.Material>();
+  const oldGeometries = new Set<THREE.BufferGeometry>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    oldGeometries.add(mesh.geometry);
+
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const m of mats) {
+      if (m) oldMaterials.add(m);
+    }
+
+    const firstMat = mats[0] as THREE.MeshStandardMaterial | undefined;
+    const map = firstMat?.map ?? null;
+    if (map) {
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.anisotropy = maxAnisotropy;
+      map.needsUpdate = true;
+    }
+
+    const bucketKey = map ? map.uuid : 'plain';
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { map, geos: [] };
+      buckets.set(bucketKey, bucket);
+    }
+
+    const normalized = normalizeGeometryForMerge(mesh.geometry, mesh.matrixWorld);
+    if (normalized.attributes.position && normalized.attributes.position.count > 0) {
+      bucket.geos.push(normalized);
+    } else {
+      normalized.dispose();
+    }
+  });
+
+  if (buckets.size === 0) return;
+
+  while (root.children.length > 0) {
+    root.remove(root.children[0]);
+  }
+  oldGeometries.forEach((g) => g.dispose());
+  oldMaterials.forEach((m) => m.dispose());
+
+  for (const { map, geos } of buckets.values()) {
+    if (geos.length === 0) continue;
+    const mergedGeo = geos.length === 1 ? geos[0] : mergeGeometries(geos, false);
+    if (geos.length > 1) {
+      geos.forEach((g) => g.dispose());
+    }
+    if (!mergedGeo) continue;
+
+    mergedGeo.computeBoundingBox();
+    mergedGeo.computeBoundingSphere();
+
+    // Explicitly set non-1.0 metalness because GLTF2 defaults omitted metallicFactor to 1.0
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map,
+      roughness: isGlassTower ? 0.44 : 0.66,
+      metalness: isGlassTower ? 0.22 : 0.08,
+      envMapIntensity: isGlassTower ? 0.95 : 0.65,
+    });
+
+    const mergedMesh = new THREE.Mesh(mergedGeo, mat);
+    mergedMesh.castShadow = !isMobile;
+    mergedMesh.receiveShadow = true;
+    mergedMesh.frustumCulled = true;
+    root.add(mergedMesh);
+  }
+}
 
 function loadBuildingTemplate(
   id: string,
   isGlassTower: boolean,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile: boolean
 ): Promise<BuildingTemplate> {
-  const cached = buildingTemplateCache.get(id);
+  const cacheKey = `${id}:${isMobile ? 'm' : 'd'}`;
+  const cached = buildingTemplateCache.get(cacheKey);
   if (cached) return cached;
 
   const loader = getCityGlbLoader();
@@ -98,32 +222,7 @@ function loadBuildingTemplate(
     .loadAsync(`${LANDMARK_BASE}/${id}.glb`)
     .then((gltf) => {
       const root = gltf.scene;
-      root.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        const nextMats = mats.map((m) => {
-          const src = m as THREE.MeshStandardMaterial | undefined;
-          const map = src?.map ?? null;
-          if (map) {
-            map.colorSpace = THREE.SRGBColorSpace;
-            map.anisotropy = maxAnisotropy;
-            map.needsUpdate = true;
-          }
-          // Explicitly set non-1.0 metalness because GLTF2 defaults omitted metallicFactor to 1.0
-          return new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            map,
-            roughness: isGlassTower ? 0.44 : 0.66,
-            metalness: isGlassTower ? 0.22 : 0.08,
-            envMapIntensity: isGlassTower ? 0.95 : 0.65,
-          });
-        });
-        mesh.material = Array.isArray(mesh.material) ? nextMats : nextMats[0];
-      });
+      mergeBuildingTemplateMeshes(root, isGlassTower, maxAnisotropy, isMobile);
 
       root.updateMatrixWorld(true);
       const box = new THREE.Box3().setFromObject(root);
@@ -139,16 +238,21 @@ function loadBuildingTemplate(
       };
     })
     .catch((err) => {
-      buildingTemplateCache.delete(id);
+      buildingTemplateCache.delete(cacheKey);
       throw err;
     });
 
-  buildingTemplateCache.set(id, promise);
+  buildingTemplateCache.set(cacheKey, promise);
   return promise;
 }
 
-function loadPropGlb(filename: string, maxAnisotropy: number): Promise<THREE.Group> {
-  const cached = propTemplateCache.get(filename);
+function loadPropGlb(
+  filename: string,
+  maxAnisotropy: number,
+  isMobile: boolean
+): Promise<THREE.Group> {
+  const cacheKey = `${filename}:${isMobile ? 'm' : 'd'}`;
+  const cached = propTemplateCache.get(cacheKey);
   if (cached) return cached;
 
   const loader = getCityGlbLoader();
@@ -159,7 +263,7 @@ function loadPropGlb(filename: string, maxAnisotropy: number): Promise<THREE.Gro
       root.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (!mesh.isMesh) return;
-        mesh.castShadow = true;
+        mesh.castShadow = !isMobile;
         mesh.receiveShadow = true;
 
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
@@ -184,11 +288,11 @@ function loadPropGlb(filename: string, maxAnisotropy: number): Promise<THREE.Gro
       return root;
     })
     .catch((err) => {
-      propTemplateCache.delete(filename);
+      propTemplateCache.delete(cacheKey);
       throw err;
     });
 
-  propTemplateCache.set(filename, promise);
+  propTemplateCache.set(cacheKey, promise);
   return promise;
 }
 
@@ -330,7 +434,8 @@ function applyBuildingToSlot(
   slot: BuildingSlot,
   tpl: BuildingTemplate,
   podiumMat: THREE.Material,
-  disposables: Array<{ dispose: () => void }>
+  disposables: Array<{ dispose: () => void }>,
+  isMobile: boolean
 ): void {
   while (slot.group.children.length > 0) {
     const oldChild = slot.group.children[0];
@@ -345,7 +450,7 @@ function applyBuildingToSlot(
   disposables.push(plinthGeo);
   const plinth = new THREE.Mesh(plinthGeo, podiumMat);
   plinth.position.y = plinthH * 0.5;
-  plinth.castShadow = true;
+  plinth.castShadow = !isMobile;
   plinth.receiveShadow = true;
   slot.group.add(plinth);
 
@@ -382,246 +487,346 @@ function applyBuildingToSlot(
 export function upgradeCityWithExternalAssets(
   targets: CityExternalUpgradeTargets,
   maxAnisotropy: number,
-  isDisposed: () => boolean
-): () => void {
+  isDisposed: () => boolean,
+  options?: CityExternalLoadOptions
+): { dispose: () => void; readyPromise: Promise<void> } {
   const disposables: Array<{ dispose: () => void }> = [];
   const texLoader = new THREE.TextureLoader();
   texLoader.setCrossOrigin('anonymous');
 
-  // 1. Upgrade Asphalt Road, Sidewalk Bricks, Seawall, Park Grass & Plaza Cobblestones
-  Promise.all([
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_diff_1k.jpg`, 38, 38, true, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_nor_gl_1k.jpg`, 38, 38, false, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_rough_1k.jpg`, 38, 38, false, maxAnisotropy),
-  ])
-    .then(([diff, nor, rough]) => {
-      if (isDisposed()) {
-        diff.dispose();
-        nor.dispose();
-        rough.dispose();
-        return;
-      }
-      disposables.push(diff, nor, rough);
-      targets.asphaltMat.map = diff;
-      targets.asphaltMat.normalMap = nor;
-      targets.asphaltMat.normalScale.set(0.65, 0.65);
-      targets.asphaltMat.roughnessMap = rough;
-      targets.asphaltMat.roughness = 0.94;
-      targets.asphaltMat.needsUpdate = true;
-    })
-    .catch(() => {});
+  const isMobile = Boolean(options?.isMobile);
+  const loadGroundPbrMaps = options?.loadGroundPbrMaps ?? !isMobile;
+  const pendingTasks: Array<Promise<unknown>> = [];
 
-  Promise.all([
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_diff_1k.jpg`, 5, 5, true, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_nor_gl_1k.jpg`, 5, 5, false, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_rough_1k.jpg`, 5, 5, false, maxAnisotropy),
-  ])
-    .then(([diff, nor, rough]) => {
-      if (isDisposed()) {
-        diff.dispose();
-        nor.dispose();
-        rough.dispose();
-        return;
+  const totalUnits =
+    5 + // ground surface sets
+    (targets.plazaSlots.length > 0 ? 1 : 0) +
+    (targets.benchSpots.length > 0 ? 1 : 0) +
+    DOWNTOWN_BUILDINGS.length +
+    MIDRISE_BUILDINGS.length;
+  let completedUnits = 0;
+  const trackUnit = <T,>(promise: Promise<T>, label: string): Promise<T> => {
+    const wrapped = promise.finally(() => {
+      completedUnits += 1;
+      if (!isDisposed()) {
+        options?.onProgress?.(completedUnits, totalUnits, label);
       }
-      disposables.push(diff, nor, rough);
-      targets.sidewalkMat.map = diff;
-      targets.sidewalkMat.normalMap = nor;
-      targets.sidewalkMat.normalScale.set(0.55, 0.55);
-      targets.sidewalkMat.roughnessMap = rough;
-      targets.sidewalkMat.roughness = 0.88;
-      targets.sidewalkMat.needsUpdate = true;
-    })
-    .catch(() => {});
+    });
+    pendingTasks.push(wrapped);
+    return wrapped;
+  };
+
+  // 1. Upgrade Asphalt Road, Sidewalk Bricks, Seawall, Park Grass & Plaza Cobblestones
+  const asphaltLoads = loadGroundPbrMaps
+    ? [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_diff_1k.jpg`, 38, 38, true, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_nor_gl_1k.jpg`, 38, 38, false, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_rough_1k.jpg`, 38, 38, false, maxAnisotropy),
+      ]
+    : [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/asphalt_03/asphalt_03_diff_1k.jpg`, 38, 38, true, maxAnisotropy),
+      ];
+
+  trackUnit(
+    Promise.all(asphaltLoads)
+      .then(([diff, nor, rough]) => {
+        if (isDisposed()) {
+          diff?.dispose();
+          nor?.dispose();
+          rough?.dispose();
+          return;
+        }
+        if (diff) {
+          disposables.push(diff);
+          targets.asphaltMat.map = diff;
+        }
+        if (nor) {
+          disposables.push(nor);
+          targets.asphaltMat.normalMap = nor;
+          targets.asphaltMat.normalScale.set(0.65, 0.65);
+        }
+        if (rough) {
+          disposables.push(rough);
+          targets.asphaltMat.roughnessMap = rough;
+        }
+        targets.asphaltMat.roughness = 0.94;
+        targets.asphaltMat.needsUpdate = true;
+      })
+      .catch(() => {}),
+    'جاري تحميل خامات الطرق...'
+  );
+
+  const sidewalkLoads = loadGroundPbrMaps
+    ? [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_diff_1k.jpg`, 5, 5, true, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_nor_gl_1k.jpg`, 5, 5, false, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_rough_1k.jpg`, 5, 5, false, maxAnisotropy),
+      ]
+    : [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/brick_pavement_02/brick_pavement_02_diff_1k.jpg`, 5, 5, true, maxAnisotropy),
+      ];
+
+  trackUnit(
+    Promise.all(sidewalkLoads)
+      .then(([diff, nor, rough]) => {
+        if (isDisposed()) {
+          diff?.dispose();
+          nor?.dispose();
+          rough?.dispose();
+          return;
+        }
+        if (diff) {
+          disposables.push(diff);
+          targets.sidewalkMat.map = diff;
+        }
+        if (nor) {
+          disposables.push(nor);
+          targets.sidewalkMat.normalMap = nor;
+          targets.sidewalkMat.normalScale.set(0.55, 0.55);
+        }
+        if (rough) {
+          disposables.push(rough);
+          targets.sidewalkMat.roughnessMap = rough;
+        }
+        targets.sidewalkMat.roughness = 0.88;
+        targets.sidewalkMat.needsUpdate = true;
+      })
+      .catch(() => {}),
+    'جاري تحميل خامات الأرصفة...'
+  );
 
   // Realistic 1K PBR Grass for the Green Plazas
-  Promise.all([
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_diff_1k.jpg`, 6, 6, true, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_nor_gl_1k.jpg`, 6, 6, false, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_rough_1k.jpg`, 6, 6, false, maxAnisotropy),
-  ])
-    .then(([diff, nor, rough]) => {
-      if (isDisposed()) {
-        diff.dispose();
-        nor.dispose();
-        rough.dispose();
-        return;
-      }
-      disposables.push(diff, nor, rough);
-      targets.grassMat.color.setHex(0xffffff);
-      targets.grassMat.map = diff;
-      targets.grassMat.normalMap = nor;
-      targets.grassMat.normalScale.set(0.7, 0.7);
-      targets.grassMat.roughnessMap = rough;
-      targets.grassMat.roughness = 0.92;
-      targets.grassMat.needsUpdate = true;
-    })
-    .catch(() => {});
+  const grassLoads = loadGroundPbrMaps
+    ? [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_diff_1k.jpg`, 6, 6, true, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_nor_gl_1k.jpg`, 6, 6, false, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_rough_1k.jpg`, 6, 6, false, maxAnisotropy),
+      ]
+    : [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/grass_path_2/grass_path_2_diff_1k.jpg`, 6, 6, true, maxAnisotropy),
+      ];
+
+  trackUnit(
+    Promise.all(grassLoads)
+      .then(([diff, nor, rough]) => {
+        if (isDisposed()) {
+          diff?.dispose();
+          nor?.dispose();
+          rough?.dispose();
+          return;
+        }
+        targets.grassMat.color.setHex(0xffffff);
+        if (diff) {
+          disposables.push(diff);
+          targets.grassMat.map = diff;
+        }
+        if (nor) {
+          disposables.push(nor);
+          targets.grassMat.normalMap = nor;
+          targets.grassMat.normalScale.set(0.7, 0.7);
+        }
+        if (rough) {
+          disposables.push(rough);
+          targets.grassMat.roughnessMap = rough;
+        }
+        targets.grassMat.roughness = 0.92;
+        targets.grassMat.needsUpdate = true;
+      })
+      .catch(() => {}),
+    'جاري تحميل خامات الحدائق...'
+  );
 
   // Realistic 1K PBR Cobblestone for Plaza Central Terrace & Walkways
-  Promise.all([
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_diff_1k.jpg`, 4, 4, true, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_nor_gl_1k.jpg`, 4, 4, false, maxAnisotropy),
-    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_rough_1k.jpg`, 4, 4, false, maxAnisotropy),
-  ])
-    .then(([diff, nor, rough]) => {
-      if (isDisposed()) {
-        diff.dispose();
-        nor.dispose();
-        rough.dispose();
-        return;
-      }
-      disposables.push(diff, nor, rough);
-      targets.plazaWalkMat.color.setHex(0xffffff);
-      targets.plazaWalkMat.map = diff;
-      targets.plazaWalkMat.normalMap = nor;
-      targets.plazaWalkMat.normalScale.set(0.6, 0.6);
-      targets.plazaWalkMat.roughnessMap = rough;
-      targets.plazaWalkMat.roughness = 0.84;
-      targets.plazaWalkMat.needsUpdate = true;
-    })
-    .catch(() => {});
+  const plazaWalkLoads = loadGroundPbrMaps
+    ? [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_diff_1k.jpg`, 4, 4, true, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_nor_gl_1k.jpg`, 4, 4, false, maxAnisotropy),
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_rough_1k.jpg`, 4, 4, false, maxAnisotropy),
+      ]
+    : [
+        loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/cobblestone_pavement/cobblestone_pavement_diff_1k.jpg`, 4, 4, true, maxAnisotropy),
+      ];
 
-  loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/concrete_floor_01/concrete_floor_01_diff_1k.jpg`, 12, 1, true, maxAnisotropy)
-    .then((diff) => {
-      if (isDisposed()) {
-        diff.dispose();
-        return;
-      }
-      disposables.push(diff);
-      targets.seawallMat.map = diff;
-      targets.seawallMat.needsUpdate = true;
-    })
-    .catch(() => {});
+  trackUnit(
+    Promise.all(plazaWalkLoads)
+      .then(([diff, nor, rough]) => {
+        if (isDisposed()) {
+          diff?.dispose();
+          nor?.dispose();
+          rough?.dispose();
+          return;
+        }
+        targets.plazaWalkMat.color.setHex(0xffffff);
+        if (diff) {
+          disposables.push(diff);
+          targets.plazaWalkMat.map = diff;
+        }
+        if (nor) {
+          disposables.push(nor);
+          targets.plazaWalkMat.normalMap = nor;
+          targets.plazaWalkMat.normalScale.set(0.6, 0.6);
+        }
+        if (rough) {
+          disposables.push(rough);
+          targets.plazaWalkMat.roughnessMap = rough;
+        }
+        targets.plazaWalkMat.roughness = 0.84;
+        targets.plazaWalkMat.needsUpdate = true;
+      })
+      .catch(() => {}),
+    'جاري تحميل الساحات...'
+  );
+
+  trackUnit(
+    loadPbrTex(texLoader, `${POLYHAVEN_TEX_BASE}/concrete_floor_01/concrete_floor_01_diff_1k.jpg`, 12, 1, true, maxAnisotropy)
+      .then((diff) => {
+        if (isDisposed()) {
+          diff.dispose();
+          return;
+        }
+        disposables.push(diff);
+        targets.seawallMat.map = diff;
+        targets.seawallMat.needsUpdate = true;
+      })
+      .catch(() => {}),
+    'جاري تحميل الكورنيش البحري...'
+  );
 
   // 2. Upgrade Green Plazas with Realistic Internet GLB Landmarks, Hedges, Planters & Globe Lamps
   if (targets.plazaSlots.length > 0) {
-    Promise.all([
-      loadPropGlb('campus-plaza-fountain-a0cab1.glb', maxAnisotropy),
-      loadPropGlb('plaza-kiosco-4a6c6e.glb', maxAnisotropy),
-      loadPropGlb('hedgerow-run-7ffc62.glb', maxAnisotropy),
-      loadPropGlb('flower-planter-550bfb.glb', maxAnisotropy),
-      loadPropGlb('globe-lamp-346cb6.glb', maxAnisotropy),
-    ])
-      .then(([fountainTpl, kioscoTpl, hedgeTpl, planterTpl, lampTpl]) => {
-        if (isDisposed()) return;
+    trackUnit(
+      Promise.all([
+        loadPropGlb('campus-plaza-fountain-a0cab1.glb', maxAnisotropy, isMobile),
+        loadPropGlb('plaza-kiosco-4a6c6e.glb', maxAnisotropy, isMobile),
+        loadPropGlb('hedgerow-run-7ffc62.glb', maxAnisotropy, isMobile),
+        loadPropGlb('flower-planter-550bfb.glb', maxAnisotropy, isMobile),
+        loadPropGlb('globe-lamp-346cb6.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([fountainTpl, kioscoTpl, hedgeTpl, planterTpl, lampTpl]) => {
+          if (isDisposed()) return;
 
-        // Shared glowing bulb material for the park globe lamps
-        const parkLampGlowMat = new THREE.MeshStandardMaterial({
-          color: 0xfffbeb,
-          emissive: 0xfde68a,
-          emissiveIntensity: 0.4,
-          roughness: 0.2,
-          metalness: 0.05,
-        });
-        disposables.push(parkLampGlowMat);
-        targets.nightGlowMaterials.push(parkLampGlowMat);
+          // Shared glowing bulb material for the park globe lamps
+          const parkLampGlowMat = new THREE.MeshStandardMaterial({
+            color: 0xfffbeb,
+            emissive: 0xfde68a,
+            emissiveIntensity: 0.4,
+            roughness: 0.2,
+            metalness: 0.05,
+          });
+          disposables.push(parkLampGlowMat);
+          targets.nightGlowMaterials.push(parkLampGlowMat);
 
-        for (const plaza of targets.plazaSlots) {
-          // Remove placeholder primitive basin/obelisk meshes
-          for (const oldMesh of plaza.proceduralMeshes) {
-            targets.scene.remove(oldMesh);
+          for (const plaza of targets.plazaSlots) {
+            // Remove placeholder primitive basin/obelisk meshes
+            for (const oldMesh of plaza.proceduralMeshes) {
+              targets.scene.remove(oldMesh);
+            }
+
+            const plazaGroup = new THREE.Group();
+            plazaGroup.position.set(plaza.cx, plaza.groundY, plaza.cz);
+
+            if (plaza.variant === 'fountain') {
+              const fountain = fountainTpl.clone(true);
+              groundAndScaleModel(fountain, 5.4);
+              plazaGroup.add(fountain);
+            } else {
+              const kiosco = kioscoTpl.clone(true);
+              groundAndScaleModel(kiosco, 7.2);
+              plazaGroup.add(kiosco);
+            }
+
+            // Ornamental trimmed hedgerows framing the 4 lawn quadrants
+            const hedgeConfigs: Array<[number, number, number]> = [
+              [0, -10.8, 0],
+              [0, 10.8, Math.PI],
+              [-10.8, 0, Math.PI / 2],
+              [10.8, 0, -Math.PI / 2],
+            ];
+            for (const [hx, hz, rot] of hedgeConfigs) {
+              const hedge = hedgeTpl.clone(true);
+              groundAndScaleModel(hedge, 3.8);
+              hedge.position.set(hx, 0, hz);
+              hedge.rotation.y = rot;
+              plazaGroup.add(hedge);
+            }
+
+            // Colorful flower planters flanking plaza entry paths
+            const planterCoords: Array<[number, number, number]> = [
+              [-4.6, -4.6, 0.3],
+              [4.6, -4.6, -0.3],
+              [-4.6, 4.6, 2.8],
+              [4.6, 4.6, -2.8],
+            ];
+            for (const [px, pz, rot] of planterCoords) {
+              const planter = planterTpl.clone(true);
+              groundAndScaleModel(planter, 1.35);
+              planter.position.set(px, 0, pz);
+              planter.rotation.y = rot;
+              plazaGroup.add(planter);
+            }
+
+            // Classic park globe lamp posts around the plaza paths
+            const lampCoords: Array<[number, number]> = [
+              [-7.6, -7.6],
+              [7.6, -7.6],
+              [-7.6, 7.6],
+              [7.6, 7.6],
+            ];
+            for (const [lx, lz] of lampCoords) {
+              const lamp = lampTpl.clone(true);
+              groundAndScaleModel(lamp, undefined, 3.6);
+              lamp.position.set(lx, 0, lz);
+              // Make top globe glass emissive at night
+              lamp.traverse((child) => {
+                const m = child as THREE.Mesh;
+                if (!m.isMesh) return;
+                const box = new THREE.Box3().setFromObject(m);
+                if (box.min.y > 2.4) {
+                  m.material = parkLampGlowMat;
+                }
+              });
+              plazaGroup.add(lamp);
+            }
+
+            targets.scene.add(plazaGroup);
           }
-
-          const plazaGroup = new THREE.Group();
-          plazaGroup.position.set(plaza.cx, plaza.groundY, plaza.cz);
-
-          if (plaza.variant === 'fountain') {
-            const fountain = fountainTpl.clone(true);
-            groundAndScaleModel(fountain, 5.4);
-            plazaGroup.add(fountain);
-          } else {
-            const kiosco = kioscoTpl.clone(true);
-            groundAndScaleModel(kiosco, 7.2);
-            plazaGroup.add(kiosco);
-          }
-
-          // Ornamental trimmed hedgerows framing the 4 lawn quadrants
-          const hedgeConfigs: Array<[number, number, number]> = [
-            [0, -10.8, 0],
-            [0, 10.8, Math.PI],
-            [-10.8, 0, Math.PI / 2],
-            [10.8, 0, -Math.PI / 2],
-          ];
-          for (const [hx, hz, rot] of hedgeConfigs) {
-            const hedge = hedgeTpl.clone(true);
-            groundAndScaleModel(hedge, 3.8);
-            hedge.position.set(hx, 0, hz);
-            hedge.rotation.y = rot;
-            plazaGroup.add(hedge);
-          }
-
-          // Colorful flower planters flanking plaza entry paths
-          const planterCoords: Array<[number, number, number]> = [
-            [-4.6, -4.6, 0.3],
-            [4.6, -4.6, -0.3],
-            [-4.6, 4.6, 2.8],
-            [4.6, 4.6, -2.8],
-          ];
-          for (const [px, pz, rot] of planterCoords) {
-            const planter = planterTpl.clone(true);
-            groundAndScaleModel(planter, 1.35);
-            planter.position.set(px, 0, pz);
-            planter.rotation.y = rot;
-            plazaGroup.add(planter);
-          }
-
-          // Classic park globe lamp posts around the plaza paths
-          const lampCoords: Array<[number, number]> = [
-            [-7.6, -7.6],
-            [7.6, -7.6],
-            [-7.6, 7.6],
-            [7.6, 7.6],
-          ];
-          for (const [lx, lz] of lampCoords) {
-            const lamp = lampTpl.clone(true);
-            groundAndScaleModel(lamp, undefined, 3.6);
-            lamp.position.set(lx, 0, lz);
-            // Make top globe glass emissive at night
-            lamp.traverse((child) => {
-              const m = child as THREE.Mesh;
-              if (!m.isMesh) return;
-              const box = new THREE.Box3().setFromObject(m);
-              if (box.min.y > 2.4) {
-                m.material = parkLampGlowMat;
-              }
-            });
-            plazaGroup.add(lamp);
-          }
-
-          targets.scene.add(plazaGroup);
-        }
-      })
-      .catch(() => {
-        // Keep procedural plaza centerpiece on unexpected offline failure
-      });
+        })
+        .catch(() => {
+          // Keep procedural plaza centerpiece on unexpected offline failure
+        }),
+      'جاري تجهيز الساحة والحدائق...'
+    );
   }
 
   // 3. Upgrade City Park & Sidewalk Benches with Real Internet GLB Benches
   if (targets.benchSpots.length > 0) {
-    Promise.all([
-      loadPropGlb('park-bench-dc8b62.glb', maxAnisotropy),
-      loadPropGlb('slatted-park-bench-24b90b.glb', maxAnisotropy),
-    ])
-      .then(([nycBenchTpl, slattedBenchTpl]) => {
-        if (isDisposed()) return;
-        for (const oldMesh of targets.proceduralBenchMeshes) {
-          targets.scene.remove(oldMesh);
-        }
+    trackUnit(
+      Promise.all([
+        loadPropGlb('park-bench-dc8b62.glb', maxAnisotropy, isMobile),
+        loadPropGlb('slatted-park-bench-24b90b.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([nycBenchTpl, slattedBenchTpl]) => {
+          if (isDisposed()) return;
+          for (const oldMesh of targets.proceduralBenchMeshes) {
+            targets.scene.remove(oldMesh);
+          }
 
-        targets.benchSpots.forEach((spot, idx) => {
-          const tpl = idx % 2 === 0 ? nycBenchTpl : slattedBenchTpl;
-          const bench = tpl.clone(true);
-          // Ground cleanly without shifting XZ away from backrest center
-          bench.updateMatrixWorld(true);
-          const box = new THREE.Box3().setFromObject(bench);
-          bench.position.set(spot.x, spot.y - box.min.y, spot.z);
-          bench.rotation.y = spot.heading;
-          targets.scene.add(bench);
-        });
-      })
-      .catch(() => {
-        // Keep procedural benches if network unavailable
-      });
+          targets.benchSpots.forEach((spot, idx) => {
+            const tpl = idx % 2 === 0 ? nycBenchTpl : slattedBenchTpl;
+            const bench = tpl.clone(true);
+            // Ground cleanly without shifting XZ away from backrest center
+            bench.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(bench);
+            bench.position.set(spot.x, spot.y - box.min.y, spot.z);
+            bench.rotation.y = spot.heading;
+            targets.scene.add(bench);
+          });
+        })
+        .catch(() => {
+          // Keep procedural benches if network unavailable
+        }),
+      'جاري تجهيز المقاعد...'
+    );
   }
 
   // 4. Replace Procedural Blob Trees with Botanical Multi-Branch EZ-Tree InstancedMeshes
@@ -659,7 +864,7 @@ export function upgradeCityWithExternalAssets(
           tpl.branchesMat,
           items.length
         );
-        branchInst.castShadow = true;
+        branchInst.castShadow = !isMobile;
         branchInst.receiveShadow = true;
 
         const leafInst = new THREE.InstancedMesh(
@@ -667,7 +872,7 @@ export function upgradeCityWithExternalAssets(
           tpl.leavesMat,
           items.length
         );
-        leafInst.castShadow = true;
+        leafInst.castShadow = !isMobile;
         leafInst.receiveShadow = true;
 
         items.forEach(([sx, sz, scale, seedIdx], i) => {
@@ -699,38 +904,49 @@ export function upgradeCityWithExternalAssets(
 
   // 5. Load Real Textured Architectural Skyscrapers & Mid-Rise Buildings
   for (const id of DOWNTOWN_BUILDINGS) {
-    loadBuildingTemplate(id, true, maxAnisotropy)
-      .then((tpl) => {
-        if (isDisposed()) return;
-        for (const slot of targets.buildingSlots) {
-          if (!slot.isDowntown) continue;
-          const assignedId = DOWNTOWN_BUILDINGS[slot.variantSeed % DOWNTOWN_BUILDINGS.length];
-          if (assignedId === id) {
-            applyBuildingToSlot(slot, tpl, targets.podiumWallMat, disposables);
+    trackUnit(
+      loadBuildingTemplate(id, true, maxAnisotropy, isMobile)
+        .then((tpl) => {
+          if (isDisposed()) return;
+          for (const slot of targets.buildingSlots) {
+            if (!slot.isDowntown) continue;
+            const assignedId = DOWNTOWN_BUILDINGS[slot.variantSeed % DOWNTOWN_BUILDINGS.length];
+            if (assignedId === id) {
+              applyBuildingToSlot(slot, tpl, targets.podiumWallMat, disposables, isMobile);
+            }
           }
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {}),
+      'جاري تحميل الأبراج والمباني...'
+    );
   }
 
   for (const id of MIDRISE_BUILDINGS) {
-    loadBuildingTemplate(id, false, maxAnisotropy)
-      .then((tpl) => {
-        if (isDisposed()) return;
-        for (const slot of targets.buildingSlots) {
-          if (slot.isDowntown) continue;
-          const assignedId = MIDRISE_BUILDINGS[slot.variantSeed % MIDRISE_BUILDINGS.length];
-          if (assignedId === id) {
-            applyBuildingToSlot(slot, tpl, targets.podiumWallMat, disposables);
+    trackUnit(
+      loadBuildingTemplate(id, false, maxAnisotropy, isMobile)
+        .then((tpl) => {
+          if (isDisposed()) return;
+          for (const slot of targets.buildingSlots) {
+            if (slot.isDowntown) continue;
+            const assignedId = MIDRISE_BUILDINGS[slot.variantSeed % MIDRISE_BUILDINGS.length];
+            if (assignedId === id) {
+              applyBuildingToSlot(slot, tpl, targets.podiumWallMat, disposables, isMobile);
+            }
           }
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {}),
+      'جاري تحميل مباني المدينة...'
+    );
   }
 
-  return () => {
-    disposables.forEach((d) => d.dispose());
-    buildingTemplateCache.clear();
-    propTemplateCache.clear();
+  const readyPromise = Promise.allSettled(pendingTasks).then(() => {});
+
+  return {
+    readyPromise,
+    dispose: () => {
+      disposables.forEach((d) => d.dispose());
+      buildingTemplateCache.clear();
+      propTemplateCache.clear();
+    },
   };
 }

@@ -18,6 +18,13 @@ import {
   upgradeCityWithExternalAssets,
 } from './externalCityAssets';
 
+export interface BuildCityWorldOptions {
+  isMobile?: boolean;
+  usePhysicalMaterials?: boolean;
+  loadGroundPbrMaps?: boolean;
+  onExternalAssetProgress?: (done: number, total: number, label: string) => void;
+}
+
 export interface CityWorld {
   buildings: BuildingCollider[];
   ramps: RampCollider[];
@@ -34,6 +41,7 @@ export interface CityWorld {
   bulbMat: THREE.MeshStandardMaterial;
   nightGlowMaterials: THREE.MeshStandardMaterial[];
   signMaterials: THREE.MeshStandardMaterial[];
+  assetsReadyPromise: Promise<void>;
   getDistrictName: (x: number, z: number) => string;
   dispose: () => void;
 }
@@ -276,8 +284,13 @@ function buildParkBenchGeometry(): { woodGeo: THREE.BufferGeometry; frameGeo: TH
 
 export function buildCityWorld(
   scene: THREE.Scene,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  options?: BuildCityWorldOptions
 ): CityWorld {
+  const isMobile = Boolean(options?.isMobile);
+  const usePhysical = options?.usePhysicalMaterials ?? !isMobile;
+  const loadGroundPbrMaps = options?.loadGroundPbrMaps ?? !isMobile;
+
   const buildings: BuildingCollider[] = [];
   const ramps: RampCollider[] = [];
 
@@ -300,7 +313,8 @@ export function buildCityWorld(
 
   // 1. Ocean surrounding the island (horizon-blended with gentle swells)
   const oceanUniforms = { uTime: { value: 0 } };
-  const oceanGeo = new THREE.PlaneGeometry(1600, 1600, 48, 48);
+  const oceanSegs = isMobile ? 28 : 48;
+  const oceanGeo = new THREE.PlaneGeometry(1600, 1600, oceanSegs, oceanSegs);
   oceanGeo.rotateX(-Math.PI / 2);
   const oceanMat = new THREE.MeshStandardMaterial({
     color: 0x0b5b88,
@@ -538,13 +552,21 @@ export function buildCityWorld(
   ];
 
   const roofTrimMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.68, metalness: 0.28 });
-  const balconyGlassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x38bdf8,
-    roughness: 0.12,
-    metalness: 0.2,
-    transparent: true,
-    opacity: 0.55,
-  });
+  const balconyGlassMat = usePhysical
+    ? new THREE.MeshPhysicalMaterial({
+        color: 0x38bdf8,
+        roughness: 0.12,
+        metalness: 0.2,
+        transparent: true,
+        opacity: 0.55,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        roughness: 0.16,
+        metalness: 0.2,
+        transparent: true,
+        opacity: 0.55,
+      });
   const balconySlabMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.6 });
   const podiumWallMat = new THREE.MeshStandardMaterial({ color: 0x222a36, roughness: 0.62, metalness: 0.18 });
   const shopWindowMat = new THREE.MeshStandardMaterial({
@@ -682,7 +704,7 @@ export function buildCityWorld(
           new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.42 })
         );
         basin.position.set(bx, 0.46, bz);
-        basin.castShadow = true;
+        basin.castShadow = !isMobile;
         basin.receiveShadow = true;
         scene.add(basin);
 
@@ -698,7 +720,7 @@ export function buildCityWorld(
           new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.22, metalness: 0.78 })
         );
         obelisk.position.set(bx, 2.65, bz);
-        obelisk.castShadow = true;
+        obelisk.castShadow = !isMobile;
         scene.add(obelisk);
 
         const variant = bx > 0 ? 'fountain' : 'kiosco';
@@ -782,7 +804,7 @@ export function buildCityWorld(
           podiumWallMat
         );
         podium.position.y = podiumH * 0.5;
-        podium.castShadow = true;
+        podium.castShadow = !isMobile;
         podium.receiveShadow = true;
         bGroup.add(podium);
 
@@ -819,7 +841,7 @@ export function buildCityWorld(
         const lowerTowerH = hasSetback ? (bh - podiumH) * 0.66 : bh - podiumH;
         const tower = new THREE.Mesh(new THREE.BoxGeometry(bw, lowerTowerH, bd), facadeMat);
         tower.position.y = podiumH + lowerTowerH * 0.5;
-        tower.castShadow = true;
+        tower.castShadow = !isMobile;
         tower.receiveShadow = true;
         bGroup.add(tower);
 
@@ -841,7 +863,7 @@ export function buildCityWorld(
             facadeMat
           );
           upperTower.position.y = topY + upperH * 0.5;
-          upperTower.castShadow = true;
+          upperTower.castShadow = !isMobile;
           upperTower.receiveShadow = true;
           bGroup.add(upperTower);
           topY += upperH;
@@ -1230,7 +1252,7 @@ export function buildCityWorld(
     const mesh = new THREE.Mesh(geo, rampMat);
     mesh.position.set(r.x, 0, r.z);
     mesh.rotation.y = r.rotationY;
-    mesh.castShadow = true;
+    mesh.castShadow = !isMobile;
     mesh.receiveShadow = true;
 
     const railL = new THREE.Mesh(new THREE.BoxGeometry(0.18, r.height * 0.4, r.length * 0.9), stripeMat);
@@ -1282,7 +1304,7 @@ export function buildCityWorld(
   };
 
   let worldDisposed = false;
-  const disposeExternalCity = upgradeCityWithExternalAssets(
+  const externalCity = upgradeCityWithExternalAssets(
     {
       scene,
       asphaltMat,
@@ -1301,7 +1323,12 @@ export function buildCityWorld(
       nightGlowMaterials,
     },
     maxAnisotropy,
-    () => worldDisposed
+    () => worldDisposed,
+    {
+      isMobile,
+      loadGroundPbrMaps,
+      onProgress: options?.onExternalAssetProgress,
+    }
   );
 
   return {
@@ -1320,10 +1347,11 @@ export function buildCityWorld(
     bulbMat,
     nightGlowMaterials,
     signMaterials,
+    assetsReadyPromise: externalCity.readyPromise,
     getDistrictName,
     dispose: () => {
       worldDisposed = true;
-      disposeExternalCity();
+      externalCity.dispose();
     },
   };
 }

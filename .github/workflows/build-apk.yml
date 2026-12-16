@@ -28,6 +28,8 @@ jobs:
         run: npm install
 
       - name: Build web game
+        env:
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL || '' }}
         run: npm run build
 
       - name: Setup Capacitor Android
@@ -38,12 +40,93 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure Landscape Orientation & App Icon
+      - name: Configure Landscape Orientation, Immersive Fullscreen & App Icon
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if ! grep -q "screenOrientation" "$MANIFEST"; then
-            sed -i 's/<activity /<activity android:screenOrientation="sensorLandscape" /' "$MANIFEST"
-          fi
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          // 1. Force sensorLandscape in AndroidManifest.xml (handles multiline <activity tags)
+          const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+          let manifest = fs.readFileSync(manifestPath, 'utf8');
+          if (/android:screenOrientation\s*=/.test(manifest)) {
+            manifest = manifest.replace(
+              /android:screenOrientation\s*=\s*"[^"]*"/g,
+              'android:screenOrientation="sensorLandscape"'
+            );
+          } else {
+            manifest = manifest.replace(
+              /<activity\b/,
+              '<activity\n            android:screenOrientation="sensorLandscape"'
+            );
+          }
+          fs.writeFileSync(manifestPath, manifest);
+
+          // 2. Also lock orientation & immersive fullscreen in MainActivity.java
+          function findMainActivity(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                const found = findMainActivity(full);
+                if (found) return found;
+              } else if (entry.name === 'MainActivity.java') {
+                return full;
+              }
+            }
+            return null;
+          }
+
+          const mainActivityPath = findMainActivity('android/app/src/main/java');
+          if (mainActivityPath) {
+            let java = fs.readFileSync(mainActivityPath, 'utf8');
+            const pkgMatch = java.match(/package\s+([^;]+);/);
+            const pkgLine = pkgMatch ? `package ${pkgMatch[1]};` : 'package com.midancity.game3d;';
+            java = `${pkgLine}
+
+          import android.content.pm.ActivityInfo;
+          import android.os.Bundle;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  if (controller != null) {
+                      controller.hide(WindowInsetsCompat.Type.systemBars());
+                      controller.setSystemBarsBehavior(
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      );
+                  }
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                      WindowInsetsControllerCompat controller =
+                          WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                      if (controller != null) {
+                          controller.hide(WindowInsetsCompat.Type.systemBars());
+                          controller.setSystemBarsBehavior(
+                              WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                          );
+                      }
+                  }
+              }
+          }
+          `;
+            fs.writeFileSync(mainActivityPath, java);
+          }
+          EOF
+
           if [ -f public/pwa-512x512.png ]; then
             for dir in android/app/src/main/res/mipmap-*dpi; do
               if [ -d "$dir" ]; then

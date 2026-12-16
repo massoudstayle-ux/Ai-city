@@ -29,6 +29,33 @@ interface NpcChatModalProps {
   onClose: () => void;
 }
 
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+function isRunningInNativeApk(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as Window & {
+    Capacitor?: { isNativePlatform?: () => boolean };
+  };
+  return Boolean(w.Capacitor?.isNativePlatform?.());
+}
+
+interface VoiceApiPayload {
+  replyText?: string;
+  audioBase64?: string;
+  mimeType?: string;
+  error?: string;
+}
+
+function tryParseJson(raw: string): VoiceApiPayload | null {
+  try {
+    return JSON.parse(raw) as VoiceApiPayload;
+  } catch {
+    return null;
+  }
+}
+
 function base64ToWavBlobUrl(base64: string, mimeType = 'audio/wav'): string {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -145,7 +172,10 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     setLoadingGreeting(true);
     void (async () => {
       try {
-        const res = await fetch('/api/npc-tts', {
+        if (isRunningInNativeApk() && !API_BASE) {
+          return;
+        }
+        const res = await fetch(`${API_BASE}/api/npc-tts`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -154,12 +184,10 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
             voiceStyle: npc.voiceStyle,
           }),
         });
-        const data = (await res.json()) as {
-          audioBase64?: string;
-          mimeType?: string;
-        };
+        const rawText = await res.text();
+        const data = tryParseJson(rawText);
         if (!mountedRef.current || requestSeqRef.current !== seq) return;
-        if (!res.ok || !data.audioBase64) return;
+        if (!res.ok || !data?.audioBase64) return;
 
         const blobUrl = base64ToWavBlobUrl(
           data.audioBase64,
@@ -209,7 +237,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     setSending(true);
 
     try {
-      const res = await fetch('/api/npc-voice-reply', {
+      if (isRunningInNativeApk() && !API_BASE) {
+        setErrorMsg(
+          'تطبيق APK يعمل محلياً على الهاتف؛ لعمل صوت AI أضف رابط الخادم المنشور في متغير API_BASE_URL قبل بناء APK.'
+        );
+        return;
+      }
+
+      const res = await fetch(`${API_BASE}/api/npc-voice-reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -234,14 +269,19 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         }),
       });
 
-      const data = (await res.json()) as {
-        replyText?: string;
-        audioBase64?: string;
-        mimeType?: string;
-        error?: string;
-      };
+      const rawText = await res.text();
+      const data = tryParseJson(rawText);
 
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
+
+      if (!data) {
+        setErrorMsg(
+          isRunningInNativeApk()
+            ? 'تعذر الوصول إلى خادم AI من التطبيق. تأكد من نشر الخادم وضبط API_BASE_URL.'
+            : 'Invalid server response from AI voice service.'
+        );
+        return;
+      }
 
       if (!res.ok || !data.replyText || !data.audioBase64) {
         setErrorMsg(
@@ -265,7 +305,11 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       playAudioUrl(blobUrl);
     } catch {
       if (mountedRef.current && requestSeqRef.current === seq) {
-        setErrorMsg('Network error while contacting Gemini voice service.');
+        setErrorMsg(
+          isRunningInNativeApk()
+            ? 'تعذر الاتصال بخادم AI من APK. تحقق من الإنترنت ورابط الخادم المنشور.'
+            : 'Network error while contacting Gemini voice service.'
+        );
       }
     } finally {
       if (mountedRef.current && requestSeqRef.current === seq) {
@@ -295,7 +339,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       }}
       className="pointer-events-auto absolute inset-x-0 bottom-2.5 z-30 flex justify-center px-3"
     >
-      <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0c1322]/90 shadow-2xl backdrop-blur-md">
+      <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0c1322]/95 shadow-2xl">
         {/* Compact Top Header Strip */}
         <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-1.5">

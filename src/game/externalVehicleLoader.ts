@@ -99,7 +99,8 @@ function buildFerrariInstance(
   template: VehicleTemplate,
   bodyColor: number,
   isSoftwareGl: boolean,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  usePhysicalMaterials: boolean
 ): {
   modelRoot: THREE.Group;
   wheels: THREE.Object3D[];
@@ -112,21 +113,37 @@ function buildFerrariInstance(
   const disposables: Array<{ dispose: () => void }> = [];
   const raw = template.scene.clone(true);
 
-  const paintMat = new THREE.MeshPhysicalMaterial({
-    color: bodyColor,
-    metalness: 0.72,
-    roughness: 0.22,
-    clearcoat: isSoftwareGl ? 0.35 : 1.0,
-    clearcoatRoughness: 0.08,
-  });
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0xdbeafe,
-    metalness: 0.1,
-    roughness: 0.06,
-    transparent: true,
-    opacity: 0.36,
-    depthWrite: false,
-  });
+  const paintMat = usePhysicalMaterials
+    ? new THREE.MeshPhysicalMaterial({
+        color: bodyColor,
+        metalness: 0.72,
+        roughness: 0.22,
+        clearcoat: isSoftwareGl ? 0.35 : 1.0,
+        clearcoatRoughness: 0.08,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: bodyColor,
+        metalness: 0.65,
+        roughness: 0.24,
+        envMapIntensity: 0.95,
+      });
+  const glassMat = usePhysicalMaterials
+    ? new THREE.MeshPhysicalMaterial({
+        color: 0xdbeafe,
+        metalness: 0.1,
+        roughness: 0.06,
+        transparent: true,
+        opacity: 0.36,
+        depthWrite: false,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: 0xdbeafe,
+        metalness: 0.15,
+        roughness: 0.1,
+        transparent: true,
+        opacity: 0.38,
+        depthWrite: false,
+      });
   const tailMat = new THREE.MeshStandardMaterial({
     color: 0xdc2626,
     emissive: 0xef4444,
@@ -343,7 +360,8 @@ export async function upgradeVehicleWithExternalGlb(
   isSoftwareGl: boolean,
   maxAnisotropy: number,
   isDisposed: () => boolean,
-  onDisposables: (items: Array<{ dispose: () => void }>) => void
+  onDisposables: (items: Array<{ dispose: () => void }>) => void,
+  usePhysicalMaterials = true
 ): Promise<{ hasTransparentCabin: boolean }> {
   const template = await getVehicleTemplate(kind);
   if (isDisposed()) return { hasTransparentCabin: false };
@@ -366,7 +384,13 @@ export async function upgradeVehicleWithExternalGlb(
   };
 
   if (kind === 'sports') {
-    const ferrari = buildFerrariInstance(template, bodyColor, isSoftwareGl, maxAnisotropy);
+    const ferrari = buildFerrariInstance(
+      template,
+      bodyColor,
+      isSoftwareGl,
+      maxAnisotropy,
+      usePhysicalMaterials
+    );
     if (isDisposed()) {
       ferrari.disposables.forEach((d) => d.dispose());
       return { hasTransparentCabin: false };

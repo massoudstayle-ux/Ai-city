@@ -36,6 +36,7 @@ import {
 } from './externalVehicleLoader';
 import { CityWorld, buildCityWorld } from './world';
 import { SoundEngine } from './sound';
+import { DeviceRenderProfile, detectDeviceProfile } from './deviceProfile';
 
 const STORAGE_KEY = 'midan_3d_gta_progress_v1';
 
@@ -77,6 +78,7 @@ interface VehicleActor {
   hasTransparentCabin: boolean;
   driverNpc?: ExternalNpcInstance;
   driverMount?: THREE.Group;
+  driverAnimAccum: number;
 }
 
 interface PedActor {
@@ -90,6 +92,7 @@ interface PedActor {
   vz: number;
   heading: number;
   walkPhase: number;
+  animAccum: number;
   axis: 'x' | 'z';
   dir: 1 | -1;
   knockTimer: number;
@@ -128,7 +131,12 @@ export class GameEngine {
   private rimLight: THREE.DirectionalLight;
   private world: CityWorld;
   private sound = new SoundEngine();
+  private deviceProfile: DeviceRenderProfile;
   private isSoftwareGl: boolean;
+  private assetsReady = false;
+  private loadingProgress = 4;
+  private loadingLabel = 'جاري تجهيز المدينة ثلاثية الأبعاد...';
+  private loadingFailSafeTimer: number | null = null;
 
   // Atmosphere, Day/Night & Weather visuals (pre-allocated, zero GC per frame)
   private timePreset: TimeOfDayPreset = 'auto';
@@ -253,29 +261,20 @@ export class GameEngine {
     this.missionsCompleted = saved.missionsCompleted;
     this.sound.setMuted(saved.muted);
 
-    // Software WebGL guard
-    this.isSoftwareGl = (() => {
-      const probe = document.createElement('canvas').getContext('webgl2');
-      if (!probe) return true;
-      const ext = probe.getExtension('WEBGL_debug_renderer_info');
-      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-      const gpu = String(probe.getParameter(param));
-      probe.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-    })();
+    // Software WebGL & Mobile GPU profile detection
+    this.deviceProfile = detectDeviceProfile();
+    this.isSoftwareGl = this.deviceProfile.isSoftwareGl;
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: this.deviceProfile.antialias,
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
-    );
+    this.renderer.setPixelRatio(this.deviceProfile.targetPixelRatio);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.deviceProfile.shadowType;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
 
     this.renderer.domElement.style.display = 'block';
@@ -314,8 +313,11 @@ export class GameEngine {
     this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.95);
     this.sunLight.position.set(45, 72, 38);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
-    const d = 55;
+    this.sunLight.shadow.mapSize.set(
+      this.deviceProfile.shadowMapSize,
+      this.deviceProfile.shadowMapSize
+    );
+    const d = this.deviceProfile.shadowBounds;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -382,6 +384,7 @@ export class GameEngine {
     this.scene.add(this.vehicleHeadlight.target);
 
     // Rain streaks system (pre-allocated buffer)
+    this.rainDropsCount = this.deviceProfile.isMobile ? 260 : 640;
     this.rainPositions = new Float32Array(this.rainDropsCount * 2 * 3);
     this.rainOffsets = new Float32Array(this.rainDropsCount * 3);
     for (let i = 0; i < this.rainDropsCount; i++) {
@@ -403,7 +406,7 @@ export class GameEngine {
     this.scene.add(this.rainLines);
 
     // Ground rain splash droplets
-    const splashCount = 160;
+    const splashCount = this.deviceProfile.isMobile ? 70 : 150;
     this.splashPositions = new Float32Array(splashCount * 3);
     this.splashLife = new Float32Array(splashCount);
     for (let i = 0; i < splashCount; i++) {
@@ -423,13 +426,51 @@ export class GameEngine {
     this.splashPoints.visible = false;
     this.scene.add(this.splashPoints);
 
+    // Unified startup loading progress tracker across city, hero, vehicles & NPCs
+    let cityProgressRatio = 0;
+    let heroLoaded = false;
+    let vehiclesLoaded = 0;
+    let totalVehicleLoads = 1;
+    let pedsLoaded = 0;
+    let totalPedLoads = 1;
+
+    const updateLoadingState = (label?: string) => {
+      if (this.disposed || this.assetsReady) return;
+      if (label) {
+        this.loadingLabel = label;
+      }
+      const vehicleRatio = vehiclesLoaded / Math.max(1, totalVehicleLoads);
+      const pedRatio = pedsLoaded / Math.max(1, totalPedLoads);
+      const pct = Math.round(
+        6 +
+          cityProgressRatio * 46 +
+          (heroLoaded ? 16 : 0) +
+          vehicleRatio * 18 +
+          pedRatio * 14
+      );
+      this.loadingProgress = Math.max(this.loadingProgress, Math.min(99, pct));
+      this.emitHud();
+    };
+
     // Build City World
-    const maxAnisotropy = this.renderer.capabilities.getMaxAnisotropy();
-    this.world = buildCityWorld(this.scene, maxAnisotropy);
+    const maxAnisotropy = Math.min(
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.deviceProfile.maxAnisotropyCap
+    );
+    this.world = buildCityWorld(this.scene, maxAnisotropy, {
+      isMobile: this.deviceProfile.isMobile,
+      usePhysicalMaterials: this.deviceProfile.usePhysicalMaterials,
+      loadGroundPbrMaps: this.deviceProfile.loadGroundPbrMaps,
+      onExternalAssetProgress: (done, total, label) => {
+        cityProgressRatio = done / Math.max(1, total);
+        updateLoadingState(label);
+      },
+    });
 
     // Plaza fountain water droplets
     if (this.world.fountainCenters.length > 0) {
-      const fCount = 120 * this.world.fountainCenters.length;
+      const perFountainCount = this.deviceProfile.isMobile ? 55 : 120;
+      const fCount = perFountainCount * this.world.fountainCenters.length;
       this.fountainPositions = new Float32Array(fCount * 3);
       this.fountainVelocities = new Float32Array(fCount * 3);
       for (let i = 0; i < fCount; i++) {
@@ -461,10 +502,18 @@ export class GameEngine {
     const shadowTex = createContactShadowTexture();
 
     // Main Playable Hero Character (Skeletal Rig + AnimationMixer)
-    this.playerHero = new HeroCharacter(shadowTex, maxAnisotropy);
+    this.playerHero = new HeroCharacter(
+      shadowTex,
+      maxAnisotropy,
+      this.deviceProfile.usePhysicalMaterials
+    );
     this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
     this.playerHero.group.rotation.y = this.playerHeading;
     this.scene.add(this.playerHero.group);
+    const heroReadyPromise = this.playerHero.readyPromise.finally(() => {
+      heroLoaded = true;
+      updateLoadingState('جاري تجهيز شخصية البطل...');
+    });
 
     // Subtle warm front key-fill for realistic facial planes & eye catchlights
     this.heroFaceFillLight = new THREE.PointLight(0xffe7d1, 0.9, 6.5, 1.4);
@@ -472,15 +521,23 @@ export class GameEngine {
     this.scene.add(this.heroFaceFillLight);
 
     // Spawn Vehicles (parked hero cars + AI traffic + police with real human drivers)
-    this.spawnVehicles(shadowTex, maxAnisotropy);
+    const vehiclePromises = this.spawnVehicles(shadowTex, maxAnisotropy);
+    totalVehicleLoads = Math.max(1, vehiclePromises.length);
+    vehiclePromises.forEach((p) => {
+      void p.finally(() => {
+        vehiclesLoaded += 1;
+        updateLoadingState('جاري تحميل السيارات والمركبات...');
+      });
+    });
 
     // Spawn Pedestrians (real external GLB human characters)
-    this.spawnPedestrians(shadowTex, maxAnisotropy);
+    const pedPromises = this.spawnPedestrians(shadowTex, maxAnisotropy);
 
     // Spawn seated distinctive player hero driver figure for driving mode
     this.playerDriverMount.userData.keepDriverMount = true;
-    spawnExternalNpcInstance('hero', maxAnisotropy, {
+    const playerDriverPromise = spawnExternalNpcInstance('hero', maxAnisotropy, {
       initialState: 'drive',
+      castShadow: false,
     })
       .then((inst) => {
         if (this.disposed) {
@@ -494,10 +551,47 @@ export class GameEngine {
         // Ignore if offline
       });
 
+    const allPedPromises = [...pedPromises, playerDriverPromise];
+    totalPedLoads = Math.max(1, allPedPromises.length);
+    allPedPromises.forEach((p) => {
+      void p.finally(() => {
+        pedsLoaded += 1;
+        updateLoadingState('جاري تجهيز شخصيات المدينة...');
+      });
+    });
+
     // Spawn Cash & Health Collectibles
     this.spawnCollectibles();
 
-    // Pre-compile shaders on hardware GPUs
+    const finishLoading = () => {
+      if (this.disposed || this.assetsReady) return;
+      if (this.loadingFailSafeTimer !== null) {
+        window.clearTimeout(this.loadingFailSafeTimer);
+        this.loadingFailSafeTimer = null;
+      }
+      this.assetsReady = true;
+      this.loadingProgress = 100;
+      this.loadingLabel = 'اكتمل تجهيز المدينة!';
+      if (!this.isSoftwareGl) {
+        this.renderer.compile(this.scene, this.camera);
+      }
+      this.emitHud();
+    };
+
+    this.loadingFailSafeTimer = window.setTimeout(() => {
+      finishLoading();
+    }, 15000);
+
+    void Promise.allSettled([
+      this.world.assetsReadyPromise,
+      heroReadyPromise,
+      ...vehiclePromises,
+      ...allPedPromises,
+    ]).then(() => {
+      finishLoading();
+    });
+
+    // Pre-compile initial base scene shaders on hardware GPUs
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
@@ -544,7 +638,11 @@ export class GameEngine {
     }
   }
 
-  private spawnVehicles(shadowTex: THREE.Texture, maxAnisotropy: number): void {
+  private spawnVehicles(
+    shadowTex: THREE.Texture,
+    maxAnisotropy: number
+  ): Array<Promise<unknown>> {
+    const promises: Array<Promise<unknown>> = [];
     const configs: Array<{
       kind: VehicleKind;
       color: number;
@@ -576,7 +674,12 @@ export class GameEngine {
     const driverRoles: NpcRole[] = ['man', 'woman', 'elder_man', 'elder_woman'];
 
     configs.forEach((cfg, idx) => {
-      const rig = createVehicleModel(cfg.kind, cfg.color, shadowTex, this.isSoftwareGl);
+      const rig = createVehicleModel(
+        cfg.kind,
+        cfg.color,
+        shadowTex,
+        this.isSoftwareGl || this.deviceProfile.isMobile
+      );
       rig.group.position.set(cfg.x, 0, cfg.z);
       rig.group.rotation.y = cfg.heading;
       this.scene.add(rig.group);
@@ -601,6 +704,7 @@ export class GameEngine {
         stunTimer: 0,
         sirenPhase: idx * 1.3,
         hasTransparentCabin: true,
+        driverAnimAccum: 0,
       };
 
       // Seat a real 3D human driver inside AI traffic & active police cruisers
@@ -617,9 +721,10 @@ export class GameEngine {
         rig.group.add(mount);
         actor.driverMount = mount;
 
-        spawnExternalNpcInstance(driverRole, maxAnisotropy, {
+        const driverPromise = spawnExternalNpcInstance(driverRole, maxAnisotropy, {
           initialState: 'drive',
           variantIndex: idx,
+          castShadow: false,
         })
           .then((inst) => {
             if (this.disposed) {
@@ -633,19 +738,21 @@ export class GameEngine {
           .catch(() => {
             // Keep vehicle running cleanly if network unavailable
           });
+        promises.push(driverPromise);
       }
 
       // Upgrade vehicle exterior asynchronously with real 3D internet GLB model
-      upgradeVehicleWithExternalGlb(
+      const vehiclePromise = upgradeVehicleWithExternalGlb(
         rig,
         cfg.kind,
         cfg.color,
-        this.isSoftwareGl,
+        this.isSoftwareGl || this.deviceProfile.isMobile,
         maxAnisotropy,
         () => this.disposed,
         (items) => {
           this.vehicleDisposables.push(...items);
-        }
+        },
+        this.deviceProfile.usePhysicalMaterials
       )
         .then(({ hasTransparentCabin }) => {
           if (this.disposed) return;
@@ -665,12 +772,19 @@ export class GameEngine {
         .catch(() => {
           // Keep detailed procedural vehicle fallback if offline
         });
+      promises.push(vehiclePromise);
 
       this.vehicles.push(actor);
     });
+
+    return promises;
   }
 
-  private spawnPedestrians(shadowTex: THREE.Texture, maxAnisotropy: number): void {
+  private spawnPedestrians(
+    shadowTex: THREE.Texture,
+    maxAnisotropy: number
+  ): Array<Promise<unknown>> {
+    const promises: Array<Promise<unknown>> = [];
     const jackets = [0xef4444, 0x3b82f6, 0x10b981, 0xf59e0b, 0x6366f1, 0xf43f5e, 0x0ea5e9];
     const pants = [0x1e293b, 0x334155, 0x1f2937, 0x3f3f46];
     const skins = [0xe6b89c, 0xd49a73, 0xa87050, 0xf0c9b0];
@@ -727,6 +841,7 @@ export class GameEngine {
         vz: 0,
         heading: axis === 'z' ? (dir > 0 ? 0 : Math.PI) : dir > 0 ? Math.PI / 2 : -Math.PI / 2,
         walkPhase: i * 0.9,
+        animAccum: 0,
         axis,
         dir,
         knockTimer: 0,
@@ -735,10 +850,11 @@ export class GameEngine {
       };
       this.peds.push(pedActor);
 
-      spawnExternalNpcInstance(role, maxAnisotropy, {
+      const pedPromise = spawnExternalNpcInstance(role, maxAnisotropy, {
         variantIndex: i,
         initialState: 'walk',
         startOffset: i * 0.37,
+        castShadow: !this.deviceProfile.isMobile,
       })
         .then((inst) => {
           if (this.disposed) {
@@ -754,7 +870,10 @@ export class GameEngine {
         .catch(() => {
           // Keep procedural fallback NPC if offline
         });
+      promises.push(pedPromise);
     });
+
+    return promises;
   }
 
   private spawnCollectibles(): void {
@@ -818,8 +937,22 @@ export class GameEngine {
     this.showToast(`مهمة جديدة: ${chosen.title} (+$${chosen.reward})`);
   }
 
+  public skipLoadingScreen(): void {
+    if (this.assetsReady) return;
+    if (this.loadingFailSafeTimer !== null) {
+      window.clearTimeout(this.loadingFailSafeTimer);
+      this.loadingFailSafeTimer = null;
+    }
+    this.assetsReady = true;
+    this.loadingProgress = 100;
+    this.loadingLabel = 'تم الدخول إلى المدينة';
+    this.emitHud();
+  }
+
   public startGame(): void {
     this.sound.unlock();
+    const ori = (screen as Screen & { orientation?: { lock?: (o: string) => Promise<void> } }).orientation;
+    ori?.lock?.('landscape')?.catch(() => {});
     this.started = true;
     this.paused = false;
     this.playerHeading = Math.PI;
@@ -978,9 +1111,8 @@ export class GameEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
-    );
+    this.deviceProfile = detectDeviceProfile();
+    this.renderer.setPixelRatio(this.deviceProfile.targetPixelRatio);
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -1291,9 +1423,10 @@ export class GameEngine {
       fountainProx
     );
 
-    // Throttle React HUD state emits to ~15Hz for smooth UI without overhead
+    // Throttle React HUD state emits to avoid UI bridge overhead
     this.hudEmitTimer += dt;
-    if (this.hudEmitTimer >= 0.065) {
+    const hudInterval = this.deviceProfile.isMobile ? 0.115 : 0.08;
+    if (this.hudEmitTimer >= hudInterval) {
       this.hudEmitTimer = 0;
       this.emitHud();
     }
@@ -1728,8 +1861,18 @@ export class GameEngine {
     for (const v of this.vehicles) {
       if (v === this.activeVehicle) continue;
 
+      const distToPlayer = Math.hypot(v.x - this.playerX, v.z - this.playerZ);
       if (v.driverNpc && v.driverMount?.visible) {
-        v.driverNpc.mixer.update(dt);
+        if (distToPlayer <= 18) {
+          v.driverNpc.mixer.update(dt + v.driverAnimAccum);
+          v.driverAnimAccum = 0;
+        } else if (distToPlayer <= 36) {
+          v.driverAnimAccum += dt;
+          if (v.driverAnimAccum >= 0.06) {
+            v.driverNpc.mixer.update(v.driverAnimAccum);
+            v.driverAnimAccum = 0;
+          }
+        }
       }
 
       if (v.stunTimer > 0) {
@@ -1867,6 +2010,8 @@ export class GameEngine {
 
       // Nearby pedestrians panic & sprint away when scared or police chase is close
       const distToPlayer = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
+      ped.rig.group.visible = distToPlayer < 105;
+
       const isFleeing =
         ped.scaredTimer > 0 || (this.wantedLevel > 0 && distToPlayer < 14);
       const baseWalk = ped.externalNpc?.walkSpeed ?? 2.05;
@@ -1901,8 +2046,17 @@ export class GameEngine {
 
       if (ped.externalNpc) {
         const anim: NpcAnimState = isFleeing ? 'run' : 'walk';
-        setExternalNpcAnimState(ped.externalNpc, anim, dt);
-      } else {
+        if (distToPlayer <= 22) {
+          setExternalNpcAnimState(ped.externalNpc, anim, dt + ped.animAccum);
+          ped.animAccum = 0;
+        } else if (distToPlayer <= 48) {
+          ped.animAccum += dt;
+          if (ped.animAccum >= 0.06) {
+            setExternalNpcAnimState(ped.externalNpc, anim, ped.animAccum);
+            ped.animAccum = 0;
+          }
+        }
+      } else if (distToPlayer < 65) {
         ped.walkPhase += dt * (isFleeing ? 12 : 7);
         const swing = Math.sin(ped.walkPhase) * (isFleeing ? 0.72 : 0.48);
         ped.rig.leftLeg.rotation.x = swing;
@@ -2516,6 +2670,9 @@ export class GameEngine {
       : 0;
 
     this.onHudUpdate({
+      assetsReady: this.assetsReady,
+      loadingProgress: this.loadingProgress,
+      loadingLabel: this.loadingLabel,
       started: this.started,
       paused: this.paused,
       inVehicle: Boolean(this.activeVehicle),
@@ -2566,6 +2723,10 @@ export class GameEngine {
 
   public dispose(): void {
     this.disposed = true;
+    if (this.loadingFailSafeTimer !== null) {
+      window.clearTimeout(this.loadingFailSafeTimer);
+      this.loadingFailSafeTimer = null;
+    }
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);

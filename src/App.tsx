@@ -26,6 +26,9 @@ import { NpcChatMessage, NpcChatModal } from './components/NpcChatModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
 const INITIAL_HUD: GameHudState = {
+  assetsReady: false,
+  loadingProgress: 0,
+  loadingLabel: 'جاري تهيئة عالم المدينة...',
   started: false,
   paused: false,
   inVehicle: false,
@@ -76,6 +79,18 @@ export default function App() {
 
   const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
   const [npcHistories, setNpcHistories] = useState<Record<string, NpcChatMessage[]>>({});
+  const [allowSkipLoading, setAllowSkipLoading] = useState(false);
+
+  useEffect(() => {
+    if (hud.assetsReady) {
+      setAllowSkipLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAllowSkipLoading(true);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [hud.assetsReady]);
 
   useEffect(() => {
     const active = hud.activeNpcChat;
@@ -399,8 +414,55 @@ export default function App() {
         </div>
       )}
 
+      {/* Startup 3D Assets Loading Screen */}
+      {!hud.assetsReady && (
+        <div
+          dir="rtl"
+          className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#090e1a] px-6 text-center"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-amber-400/25 bg-[#0e1628] p-6 shadow-2xl">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-500/15">
+              <Navigation className="h-6 w-6 text-amber-400" />
+            </div>
+            <h1 className="text-2xl font-extrabold tracking-tight text-white">
+              ميدان 3D · Midan City
+            </h1>
+            <p className="mt-1.5 text-xs text-slate-300">
+              جاري تحميل المباني والسيارات والشخصيات ثلاثية الأبعاد
+            </p>
+
+            <div className="mt-5">
+              <div className="mb-2 flex items-center justify-between text-xs font-bold">
+                <span className="text-amber-300">{hud.loadingLabel}</span>
+                <span className="font-display-num text-emerald-400">
+                  {Math.max(0, Math.min(100, Math.round(hud.loadingProgress)))}%
+                </span>
+              </div>
+              <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800/90 p-0.5">
+                <div
+                  className="h-full rounded-full bg-gradient-to-l from-amber-400 to-emerald-400 transition-all duration-200"
+                  style={{
+                    width: `${Math.max(4, Math.min(100, Math.round(hud.loadingProgress)))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {allowSkipLoading && (
+              <button
+                type="button"
+                onClick={() => engineRef.current?.skipLoadingScreen()}
+                className="mt-5 inline-flex h-10 items-center justify-center rounded-xl border border-white/15 bg-slate-800 px-4 text-xs font-bold text-slate-200 hover:bg-slate-700 active:scale-95 transition-transform"
+              >
+                تخطي الانتظار والدخول الآن
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Title / Launch Screen — Bottom Docked so 3D Hero is 100% Unobstructed */}
-      {!hud.started && (
+      {hud.assetsReady && !hud.started && (
         <div
           dir="rtl"
           className="pointer-events-none absolute inset-0 z-30 flex flex-col justify-between p-4 sm:p-6"

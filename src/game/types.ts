@@ -65,6 +65,9 @@ export interface NpcChatTarget {
 }
 
 export interface GameHudState {
+  assetsReady: boolean;
+  loadingProgress: number;
+  loadingLabel: string;
   started: boolean;
   paused: boolean;
   inVehicle: boolean;

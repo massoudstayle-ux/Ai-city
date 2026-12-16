@@ -191,21 +191,34 @@ export function applyRpmWardrobe(
   return createdMaterials;
 }
 
-function makeEyewear(style: 'aviator' | 'reading', eyeZ: number, eyeY: number): THREE.Group {
+function makeEyewear(
+  style: 'aviator' | 'reading',
+  eyeZ: number,
+  eyeY: number,
+  usePhysical = true
+): THREE.Group {
   const grp = new THREE.Group();
   const frameMat = new THREE.MeshStandardMaterial({
     color: style === 'aviator' ? 0xd4af37 : 0x334155,
     metalness: 0.85,
     roughness: 0.25,
   });
-  const lensMat = new THREE.MeshPhysicalMaterial({
-    color: style === 'aviator' ? 0x111827 : 0xe2e8f0,
-    metalness: style === 'aviator' ? 0.35 : 0.05,
-    roughness: 0.08,
-    transparent: true,
-    opacity: style === 'aviator' ? 0.72 : 0.32,
-    clearcoat: 1.0,
-  });
+  const lensMat = usePhysical
+    ? new THREE.MeshPhysicalMaterial({
+        color: style === 'aviator' ? 0x111827 : 0xe2e8f0,
+        metalness: style === 'aviator' ? 0.35 : 0.05,
+        roughness: 0.08,
+        transparent: true,
+        opacity: style === 'aviator' ? 0.72 : 0.32,
+        clearcoat: 1.0,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: style === 'aviator' ? 0x111827 : 0xe2e8f0,
+        metalness: style === 'aviator' ? 0.35 : 0.05,
+        roughness: 0.14,
+        transparent: true,
+        opacity: style === 'aviator' ? 0.72 : 0.32,
+      });
 
   const lensGeo = new THREE.CylinderGeometry(
     style === 'aviator' ? 0.021 : 0.017,

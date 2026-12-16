@@ -414,9 +414,11 @@ export async function spawnExternalNpcInstance(
     variantIndex?: number;
     initialState?: NpcAnimState;
     startOffset?: number;
+    castShadow?: boolean;
   }
 ): Promise<ExternalNpcInstance> {
   const variant = options?.variantIndex ?? 0;
+  const shouldCastShadow = options?.castShadow ?? true;
   const cfg = getRoleConfig(role, variant);
   const template = await getBaseTemplate(cfg.baseRig, maxAnisotropy);
   const cloned = SkeletonUtils.clone(template.model);
@@ -426,7 +428,7 @@ export async function spawnExternalNpcInstance(
   cloned.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (!mesh.isMesh) return;
-    mesh.castShadow = true;
+    mesh.castShadow = shouldCastShadow;
     mesh.receiveShadow = true;
     mesh.frustumCulled = false;
   });
