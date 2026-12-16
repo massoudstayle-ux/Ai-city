@@ -1,0 +1,593 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Pause,
+  Play,
+  Star,
+  Volume2,
+  VolumeX,
+  Trophy,
+  Navigation,
+  Bone,
+  User,
+  Sun,
+  Moon,
+  Sunset,
+  CloudRain,
+  CloudFog,
+  CloudLightning,
+} from 'lucide-react';
+import { GameEngine } from './game/GameEngine';
+import { GameHudState } from './game/types';
+import { TouchJoystick } from './components/TouchJoystick';
+import { ActionButtons } from './components/ActionButtons';
+import { Minimap } from './components/Minimap';
+import { NpcChatMessage, NpcChatModal } from './components/NpcChatModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+
+const INITIAL_HUD: GameHudState = {
+  started: false,
+  paused: false,
+  inVehicle: false,
+  canEnterVehicle: false,
+  nearbyVehicleLabel: '',
+  currentVehicleLabel: '',
+  canSitBench: false,
+  isSitting: false,
+  nearbyNpc: null,
+  activeNpcChat: null,
+  health: 100,
+  maxHealth: 100,
+  cash: 500,
+  wantedLevel: 0,
+  speedKmh: 0,
+  nitro: 100,
+  stuntsCompleted: 0,
+  missionsCompleted: 0,
+  districtName: 'وسط المدينة · Downtown',
+  toastMessage: null,
+  playerX: 0,
+  playerZ: 18,
+  playerHeading: Math.PI,
+  cameraYaw: Math.PI,
+  minimapEntities: [],
+  mission: null,
+  wasted: false,
+  muted: false,
+  cameraMode: 'chase',
+  timePreset: 'auto',
+  weatherPreset: 'auto',
+  effectivePhase: 'day',
+  effectiveWeather: 'clear',
+  showRig: false,
+  crouching: false,
+  titleZoomFace: false,
+  previewAnim: 'idle',
+};
+
+export default function App() {
+  const canvasMountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<GameEngine | null>(null);
+  const camDragRef = useRef<{ pointerId: number | null; lastX: number; lastY: number }>({
+    pointerId: null,
+    lastX: 0,
+    lastY: 0,
+  });
+
+  const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
+  const [npcHistories, setNpcHistories] = useState<Record<string, NpcChatMessage[]>>({});
+
+  useEffect(() => {
+    const active = hud.activeNpcChat;
+    if (!active) return;
+    setNpcHistories((prev) => {
+      if (prev[active.id]) return prev;
+      return {
+        ...prev,
+        [active.id]: [
+          {
+            id: `greet-${active.id}`,
+            sender: 'npc',
+            text: active.greeting,
+          },
+        ],
+      };
+    });
+  }, [hud.activeNpcChat]);
+
+  const handleAppendNpcMessage = (npcId: string, msg: NpcChatMessage) => {
+    setNpcHistories((prev) => ({
+      ...prev,
+      [npcId]: [...(prev[npcId] ?? []), msg],
+    }));
+  };
+
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const engine = new GameEngine(mount, (nextState) => {
+      setHud(nextState);
+    });
+    engineRef.current = engine;
+
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, []);
+
+  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (hud.paused) return;
+    if (camDragRef.current.pointerId !== null) return;
+    camDragRef.current.pointerId = e.pointerId;
+    camDragRef.current.lastX = e.clientX;
+    camDragRef.current.lastY = e.clientY;
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (camDragRef.current.pointerId !== e.pointerId) return;
+    const dx = e.clientX - camDragRef.current.lastX;
+    const dy = e.clientY - camDragRef.current.lastY;
+    camDragRef.current.lastX = e.clientX;
+    camDragRef.current.lastY = e.clientY;
+
+    if (engineRef.current) {
+      engineRef.current.input.cameraDeltaX += dx * 0.0055;
+      engineRef.current.input.cameraDeltaY += dy * 0.004;
+    }
+  };
+
+  const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (camDragRef.current.pointerId === e.pointerId) {
+      camDragRef.current.pointerId = null;
+    }
+  };
+
+  const missionDist = hud.mission
+    ? Math.round(
+        Math.hypot(hud.mission.targetX - hud.playerX, hud.mission.targetZ - hud.playerZ)
+      )
+    : 0;
+
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-[#0b101b] select-none">
+      {/* Isolated WebGL Canvas Mount */}
+      <div
+        ref={canvasMountRef}
+        className="absolute inset-0 h-full w-full"
+        aria-label="عالم اللعبة ثلاثي الأبعاد"
+      />
+
+      {/* Camera Orbit Touch Layer (spans open viewport behind HUD controls) */}
+      <div
+        onPointerDown={handleViewportPointerDown}
+        onPointerMove={handleViewportPointerMove}
+        onPointerUp={handleViewportPointerUp}
+        onPointerCancel={handleViewportPointerUp}
+        className="touch-none-strict absolute inset-0 z-10"
+      />
+
+      {/* Active Gameplay HUD */}
+      {hud.started && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 sm:p-5">
+          {/* Top Bar: Minimap (Left) & Stats + Controls (Right) */}
+          <div className="flex items-start justify-between gap-3">
+            {/* Top-Left: Minimap + Mission Info */}
+            <div className="flex flex-col items-start gap-2">
+              <Minimap
+                playerX={hud.playerX}
+                playerZ={hud.playerZ}
+                playerHeading={hud.playerHeading}
+                entities={hud.minimapEntities}
+                wantedLevel={hud.wantedLevel}
+              />
+              <div className="rounded-lg border border-white/15 bg-[#0c121e]/85 px-2.5 py-1 text-[11px] font-semibold text-slate-200 shadow">
+                {hud.districtName}
+              </div>
+              {hud.mission && (
+                <div
+                  dir="rtl"
+                  className="max-w-[210px] rounded-xl border border-amber-400/35 bg-[#0c121e]/88 px-3 py-2 text-right shadow-lg"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                    <Navigation className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{hud.mission.title}</span>
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-300 font-display-num">
+                    <span>{missionDist}m</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{Math.max(0, Math.ceil(hud.mission.timeLeft))}s</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-400">+${hud.mission.reward}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Top-Right: Cash, Health, Wanted Stars & Utility Buttons */}
+            <div className="flex flex-col items-end gap-2">
+              <div className="pointer-events-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.cycleTimePreset()}
+                  aria-label="تبديل الوقت (نهار / غروب / ليل)"
+                  title="الوقت"
+                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-amber-300 hover:bg-[#172033] active:scale-95 transition-transform"
+                >
+                  {hud.effectivePhase === 'night' ? (
+                    <Moon className="h-5 w-5 text-sky-300" />
+                  ) : hud.effectivePhase === 'sunset' ? (
+                    <Sunset className="h-5 w-5 text-orange-400" />
+                  ) : (
+                    <Sun className="h-5 w-5 text-amber-300" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.cycleWeatherPreset()}
+                  aria-label="تبديل الطقس (صافي / ضباب / مطر / عاصفة)"
+                  title="الطقس"
+                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-sky-200 hover:bg-[#172033] active:scale-95 transition-transform"
+                >
+                  {hud.effectiveWeather === 'storm' ? (
+                    <CloudLightning className="h-5 w-5 text-amber-300" />
+                  ) : hud.effectiveWeather === 'rain' ? (
+                    <CloudRain className="h-5 w-5 text-sky-400" />
+                  ) : hud.effectiveWeather === 'fog' ? (
+                    <CloudFog className="h-5 w-5 text-slate-300" />
+                  ) : (
+                    <Sun className="h-5 w-5 text-emerald-300" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.cycleCameraMode()}
+                  aria-label="تبديل الكاميرا"
+                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                >
+                  <Camera className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.toggleMute()}
+                  aria-label={hud.muted ? 'تشغيل الصوت' : 'كتم الصوت'}
+                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                >
+                  {hud.muted ? <VolumeX className="h-5 w-5 text-rose-400" /> : <Volume2 className="h-5 w-5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.togglePause()}
+                  aria-label="إيقاف مؤقت"
+                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-[#0c121e]/85 text-slate-100 hover:bg-[#172033] active:scale-95 transition-transform"
+                >
+                  <Pause className="h-5 w-5" />
+                </button>
+              </div>
+
+              {/* Cash & Health Panel */}
+              <div className="flex flex-col items-end gap-1.5 rounded-xl border border-white/15 bg-[#0c121e]/85 px-3.5 py-2.5 shadow-lg">
+                <div className="font-display-num text-xl sm:text-2xl font-bold tracking-tight text-emerald-400">
+                  ${hud.cash.toLocaleString()}
+                </div>
+
+                {/* Health Bar */}
+                <div className="flex items-center gap-2">
+                  <span className="font-display-num text-[11px] font-bold text-slate-300">
+                    {hud.health}%
+                  </span>
+                  <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full transition-all duration-150 ${
+                        hud.health > 40 ? 'bg-emerald-400' : 'bg-rose-500'
+                      }`}
+                      style={{ width: `${Math.max(0, Math.min(100, hud.health))}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Wanted Stars */}
+                {hud.wantedLevel > 0 && (
+                  <div className="flex items-center gap-1 pt-0.5" aria-label={`مستوى المطاردة ${hud.wantedLevel}`}>
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <Star
+                        key={star}
+                        className={`h-4 w-4 ${
+                          star <= hud.wantedLevel
+                            ? 'fill-amber-400 text-amber-400'
+                            : 'text-slate-600'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Vehicle Speedometer */}
+              {hud.inVehicle && (
+                <div className="flex items-baseline gap-2 rounded-xl border border-amber-400/30 bg-[#0c121e]/88 px-3.5 py-1.5 shadow-lg">
+                  <span className="font-display-num text-2xl font-bold text-amber-300">
+                    {hud.speedKmh}
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-300">KM/H</span>
+                  <span className="text-[11px] text-slate-400">·</span>
+                  <span className="text-xs font-semibold text-slate-200">{hud.currentVehicleLabel}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Center-Top Non-Intrusive Toast Banner */}
+          {hud.toastMessage && (
+            <div className="pointer-events-none absolute left-1/2 top-24 sm:top-8 -translate-x-1/2">
+              <div
+                dir="rtl"
+                className="rounded-xl border border-amber-400/40 bg-[#0c121e]/92 px-4 py-2 text-center text-xs sm:text-sm font-bold text-amber-200 shadow-xl whitespace-nowrap"
+              >
+                {hud.toastMessage}
+              </div>
+            </div>
+          )}
+
+          {/* Bottom Controls: Left Virtual Joystick + Right Action Buttons */}
+          {!hud.activeNpcChat && (
+            <div className="flex items-end justify-between pb-2 sm:pb-3">
+              <div className="pointer-events-auto">
+                <TouchJoystick
+                  inVehicle={hud.inVehicle}
+                  onChange={(x, y) => {
+                    if (engineRef.current) {
+                      engineRef.current.input.moveX = x;
+                      engineRef.current.input.moveY = y;
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="pointer-events-auto">
+                <ActionButtons
+                  inVehicle={hud.inVehicle}
+                  canEnterVehicle={hud.canEnterVehicle}
+                  nearbyVehicleLabel={hud.nearbyVehicleLabel}
+                  canSitBench={hud.canSitBench}
+                  isSitting={hud.isSitting}
+                  nearbyNpcName={hud.nearbyNpc?.name ?? ''}
+                  nitro={hud.nitro}
+                  crouching={hud.crouching}
+                  onSprintChange={(pressed) => {
+                    if (engineRef.current) engineRef.current.input.sprint = pressed;
+                  }}
+                  onToggleCrouch={() => engineRef.current?.toggleCrouch()}
+                  onJump={() => engineRef.current?.triggerJumpOrHandbrake()}
+                  onAttack={() => engineRef.current?.triggerAttack()}
+                  onEnterExit={() => engineRef.current?.requestEnterExit()}
+                  onSitBench={() => engineRef.current?.requestSitOrStand()}
+                  onTalkNpc={() => engineRef.current?.startNpcChat()}
+                  onGasChange={(pressed) => {
+                    if (engineRef.current) engineRef.current.input.gas = pressed;
+                  }}
+                  onBrakeChange={(pressed) => {
+                    if (engineRef.current) engineRef.current.input.brake = pressed;
+                  }}
+                  onNitroChange={(pressed) => {
+                    if (engineRef.current) engineRef.current.input.nitro = pressed;
+                  }}
+                  onHornChange={(pressed) => {
+                    if (engineRef.current) engineRef.current.input.horn = pressed;
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Interactive Gemini AI NPC Dialogue Drawer */}
+          {hud.activeNpcChat && !hud.paused && (
+            <NpcChatModal
+              npc={hud.activeNpcChat}
+              messages={npcHistories[hud.activeNpcChat.id] ?? []}
+              districtName={hud.districtName}
+              wantedLevel={hud.wantedLevel}
+              cash={hud.cash}
+              stuntsCompleted={hud.stuntsCompleted}
+              missionsCompleted={hud.missionsCompleted}
+              muted={hud.muted}
+              onAppendMessage={handleAppendNpcMessage}
+              onClose={() => engineRef.current?.endNpcChat()}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Title / Launch Screen — Bottom Docked so 3D Hero is 100% Unobstructed */}
+      {!hud.started && (
+        <div
+          dir="rtl"
+          className="pointer-events-none absolute inset-0 z-30 flex flex-col justify-between p-4 sm:p-6"
+        >
+          {/* Top-Right Compact Title Badge */}
+          <div className="flex items-start justify-between gap-3">
+            <div className="rounded-xl border border-white/15 bg-[#0d1424]/85 px-3.5 py-2 shadow-lg">
+              <h1 className="text-lg sm:text-xl font-extrabold text-white">
+                ميدان 3D · Midan City
+              </h1>
+              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-300">
+                <span>المهام: {hud.missionsCompleted}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-display-num text-emerald-400 font-bold">
+                  ${hud.cash.toLocaleString()}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>القفزات: {hud.stuntsCompleted}</span>
+              </div>
+            </div>
+
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+              <PWAInstallButton />
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleTitleZoomFace()}
+                className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-lg active:scale-95 transition-transform ${
+                  hud.titleZoomFace
+                    ? 'border-sky-400 bg-sky-500 text-slate-950'
+                    : 'border-white/20 bg-[#0d1424]/88 text-slate-100 hover:bg-[#172033]'
+                }`}
+              >
+                <User className="h-4 w-4" />
+                <span>{hud.titleZoomFace ? 'الجسم كامل' : 'تقريب للوجه'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleShowRig()}
+                className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-lg active:scale-95 transition-transform ${
+                  hud.showRig
+                    ? 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-white/20 bg-[#0d1424]/88 text-slate-100 hover:bg-[#172033]'
+                }`}
+              >
+                <Bone className="h-4 w-4" />
+                <span>{hud.showRig ? 'إخفاء Rig' : 'عرض Rig'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom Dock: Animation Preview Strip + Play CTA */}
+          <div className="pointer-events-auto mx-auto w-full max-w-lg rounded-2xl border border-white/15 bg-[#0d1424]/92 p-4 shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-amber-300">معاينة حركات الشخصية (Rig)</span>
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    ['idle', 'وقوف'],
+                    ['walk', 'مشي'],
+                    ['run', 'جري'],
+                    ['jump', 'قفز'],
+                    ['crouch', 'انحناء'],
+                    ['combat', 'قتال'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => engineRef.current?.setPreviewAnim(key)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                      hud.previewAnim === key
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-800/90 text-slate-200 hover:bg-slate-700'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.startGame()}
+                className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-6 text-base font-extrabold text-slate-950 shadow-lg hover:bg-amber-400 active:scale-[0.98] transition-all"
+              >
+                <Play className="h-5 w-5 fill-slate-950" />
+                <span>ابدأ اللعب</span>
+              </button>
+              <div className="flex items-center justify-center gap-2 text-[11px] text-slate-300 sm:text-right">
+                <Trophy className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>جويستيك باليسار · أزرار حركة وقيادة باليمين</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pause Overlay */}
+      {hud.started && hud.paused && (
+        <div
+          dir="rtl"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+        >
+          <div className="w-full max-w-xs rounded-2xl border border-white/15 bg-[#0d1424] p-6 text-center shadow-2xl">
+            <h2 className="text-2xl font-extrabold text-white">إيقاف مؤقت</h2>
+            <p className="mt-1 text-xs text-slate-400">{hud.districtName}</p>
+            <div className="mt-5 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.togglePause()}
+                className="flex h-12 items-center justify-center gap-2 rounded-xl bg-amber-500 font-extrabold text-slate-950 active:scale-[0.98]"
+              >
+                <Play className="h-4 w-4 fill-slate-950" />
+                <span>متابعة اللعب</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.cycleTimePreset()}
+                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+              >
+                <Sun className="h-4 w-4 text-amber-300" />
+                <span>
+                  الوقت:{' '}
+                  {hud.timePreset === 'auto'
+                    ? 'تلقائي'
+                    : hud.timePreset === 'day'
+                    ? 'نهار'
+                    : hud.timePreset === 'sunset'
+                    ? 'غروب'
+                    : 'ليل'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.cycleWeatherPreset()}
+                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+              >
+                <CloudRain className="h-4 w-4 text-sky-400" />
+                <span>
+                  الطقس:{' '}
+                  {hud.weatherPreset === 'auto'
+                    ? 'تلقائي'
+                    : hud.weatherPreset === 'clear'
+                    ? 'صافي'
+                    : hud.weatherPreset === 'fog'
+                    ? 'ضباب'
+                    : hud.weatherPreset === 'rain'
+                    ? 'مطر'
+                    : 'عاصفة'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleShowRig()}
+                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+              >
+                <Bone className="h-4 w-4" />
+                <span>{hud.showRig ? 'إخفاء الهيكل العظمي (Rig)' : 'عرض الهيكل العظمي (Rig)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleMute()}
+                className="flex h-12 items-center justify-center gap-2 rounded-xl border border-white/15 bg-slate-800/80 font-bold text-slate-100 active:scale-[0.98]"
+              >
+                {hud.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                <span>{hud.muted ? 'تشغيل الصوت' : 'كتم الصوت'}</span>
+              </button>
+              <PWAInstallButton />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Wasted Overlay */}
+      {hud.wasted && (
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-rose-950/60">
+          <div className="text-center">
+            <div className="font-display-num text-4xl sm:text-5xl font-extrabold tracking-widest text-rose-400">
+              WASTED
+            </div>
+            <p className="mt-2 text-sm font-bold text-white">جاري نقلك إلى المستشفى...</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

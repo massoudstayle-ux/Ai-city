@@ -1,0 +1,6 @@
+{
+  "name": "Midan 3D - Open World City",
+  "description": "3D GTA-style open-world mobile action and driving game with virtual joystick and touch action controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

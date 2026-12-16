@@ -1,0 +1,2600 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  BenchSpot,
+  CameraMode,
+  GameHudState,
+  MinimapEntity,
+  MissionInfo,
+  NpcChatTarget,
+  SavedProgress,
+  TimeOfDayPreset,
+  TouchInputState,
+  VehicleKind,
+  WeatherPreset,
+} from './types';
+import {
+  CharacterRig,
+  VehicleRig,
+  createCharacterModel,
+  createCollectibleModel,
+  createVehicleModel,
+} from './models';
+import { HeroAnimState, HeroCharacter } from './heroCharacter';
+import {
+  ExternalNpcInstance,
+  NpcAnimState,
+  NpcRole,
+  setExternalNpcAnimState,
+  spawnExternalNpcInstance,
+} from './externalNpcLoader';
+import { NpcPersona, createNpcPersona } from './npcPersonas';
+import { createContactShadowTexture } from './textures';
+import {
+  upgradeVehicleWithExternalGlb,
+  clearExternalVehicleCache,
+} from './externalVehicleLoader';
+import { CityWorld, buildCityWorld } from './world';
+import { SoundEngine } from './sound';
+
+const STORAGE_KEY = 'midan_3d_gta_progress_v1';
+
+const VEHICLE_LABELS: Record<VehicleKind, string> = {
+  sports: 'كوبيه رياضية',
+  muscle: 'سيارة كلاسيكية',
+  taxi: 'تاكسي المدينة',
+  police: 'دورية شرطة',
+  suv: 'دفع رباعي',
+};
+
+const VEHICLE_TOP_SPEED: Record<VehicleKind, number> = {
+  sports: 40,
+  muscle: 36,
+  taxi: 31,
+  police: 37,
+  suv: 32,
+};
+
+interface VehicleActor {
+  id: number;
+  kind: VehicleKind;
+  rig: VehicleRig;
+  x: number;
+  y: number;
+  z: number;
+  vy: number;
+  heading: number;
+  speed: number;
+  steerAngle: number;
+  wheelSpin: number;
+  isPolice: boolean;
+  aiDriven: boolean;
+  aiAxis: 'x' | 'z';
+  aiDir: 1 | -1;
+  aiTargetSpeed: number;
+  stunTimer: number;
+  sirenPhase: number;
+  hasTransparentCabin: boolean;
+  driverNpc?: ExternalNpcInstance;
+  driverMount?: THREE.Group;
+}
+
+interface PedActor {
+  rig: CharacterRig;
+  externalNpc?: ExternalNpcInstance;
+  persona: NpcPersona;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  heading: number;
+  walkPhase: number;
+  axis: 'x' | 'z';
+  dir: 1 | -1;
+  knockTimer: number;
+  scaredTimer: number;
+  inConversation: boolean;
+}
+
+interface CollectibleActor {
+  type: 'cash' | 'health';
+  mesh: THREE.Group;
+  x: number;
+  z: number;
+  value: number;
+  cooldown: number;
+}
+
+// Pre-allocated math helpers (zero GC inside animation loop)
+const _camDesired = new THREE.Vector3();
+const _camLookTarget = new THREE.Vector3();
+const _forwardVec = new THREE.Vector3();
+
+function shortestAngleDiff(from: number, to: number): number {
+  let diff = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return diff;
+}
+
+export class GameEngine {
+  private container: HTMLElement;
+  private onHudUpdate: (state: GameHudState) => void;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private hemiLight: THREE.HemisphereLight;
+  private sunLight: THREE.DirectionalLight;
+  private rimLight: THREE.DirectionalLight;
+  private world: CityWorld;
+  private sound = new SoundEngine();
+  private isSoftwareGl: boolean;
+
+  // Atmosphere, Day/Night & Weather visuals (pre-allocated, zero GC per frame)
+  private timePreset: TimeOfDayPreset = 'auto';
+  private weatherPreset: WeatherPreset = 'auto';
+  private dayPhase = 0.28; // 0: sunrise, 0.25: noon, 0.5: sunset, 0.75: midnight
+  private weatherTimer = 0;
+  private rainIntensity = 0;
+  private fogDensity = 0.0032;
+  private lightningFlash = 0;
+  private lightningCooldown = 6.5;
+  private sunDisc: THREE.Mesh;
+  private moonDisc: THREE.Mesh;
+  private starField: THREE.Points;
+  private starMat: THREE.PointsMaterial;
+  private streetLampLights: THREE.PointLight[] = [];
+  private vehicleHeadlight: THREE.SpotLight;
+  private rainLines: THREE.LineSegments;
+  private rainPositions: Float32Array;
+  private rainOffsets: Float32Array;
+  private rainDropsCount = 720;
+  private rainMat: THREE.LineBasicMaterial;
+  private splashPoints: THREE.Points;
+  private splashPositions: Float32Array;
+  private splashLife: Float32Array;
+  private splashMat: THREE.PointsMaterial;
+  private fountainPoints: THREE.Points | null = null;
+  private fountainPositions: Float32Array | null = null;
+  private fountainVelocities: Float32Array | null = null;
+
+  private clock = new THREE.Clock();
+  private frameId = 0;
+  private disposed = false;
+
+  // Player state
+  private playerHero: HeroCharacter;
+  private playerDriverNpc: ExternalNpcInstance | null = null;
+  private playerDriverMount = new THREE.Group();
+  private heroFaceFillLight: THREE.PointLight;
+  private playerX = 0;
+  private playerY = 0;
+  private playerZ = 18;
+  private playerVy = 0;
+  private playerHeading = 0;
+  private punchTimer = 0;
+  private punchCooldown = 0;
+  private showRig = false;
+  private crouching = false;
+  private activeBench: BenchSpot | null = null;
+  private footstepTimer = 0;
+  private titleZoomFace = false;
+  private previewAnim: HeroAnimState = 'idle';
+  private health = 100;
+  private maxHealth = 100;
+  private cash = 500;
+  private stuntsCompleted = 0;
+  private missionsCompleted = 0;
+  private wantedLevel = 0;
+  private wantedCooldown = 0;
+  private wasted = false;
+  private wastedTimer = 0;
+
+  // Driving & airborne stunt tracking
+  private activeVehicle: VehicleActor | null = null;
+  private nitro = 100;
+  private airTime = 0;
+
+  // Camera state
+  private cameraMode: CameraMode = 'chase';
+  private cameraYaw = Math.PI;
+  private cameraPitch = 0.34;
+  private currentFov = 62;
+  private titleOrbitYaw = 0.28;
+  private titleOrbitPitch = 0.08;
+  private titleCamRadius = 2.55;
+  private titleLookY = 1.02;
+
+  // Game lifecycle
+  private started = false;
+  private paused = false;
+  private toastMessage: string | null = null;
+  private toastTimer = 0;
+  private hudEmitTimer = 0;
+
+  // World actors
+  private vehicles: VehicleActor[] = [];
+  private vehicleDisposables: Array<{ dispose: () => void }> = [];
+  private peds: PedActor[] = [];
+  private activeChatPed: PedActor | null = null;
+  private collectibles: CollectibleActor[] = [];
+  private mission: MissionInfo | null = null;
+  private missionCooldown = 2.0;
+
+  // Input ref populated by React UI & keyboard
+  public input: TouchInputState = {
+    moveX: 0,
+    moveY: 0,
+    sprint: false,
+    jump: false,
+    attack: false,
+    gas: false,
+    brake: false,
+    nitro: false,
+    horn: false,
+    enterExitRequested: false,
+    sitRequested: false,
+    cameraDeltaX: 0,
+    cameraDeltaY: 0,
+  };
+  private keys: Record<string, boolean> = {};
+  private prevJumpKey = false;
+  private prevHornState = false;
+  private contextLost = false;
+
+  constructor(container: HTMLElement, onHudUpdate: (state: GameHudState) => void) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+
+    // Load saved progress
+    const saved = this.loadProgress();
+    this.cash = Math.max(500, saved.bestCash);
+    this.stuntsCompleted = saved.stuntsCompleted;
+    this.missionsCompleted = saved.missionsCompleted;
+    this.sound.setMuted(saved.muted);
+
+    // Software WebGL guard
+    this.isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+      const gpu = String(probe.getParameter(param));
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
+    );
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    container.appendChild(this.renderer.domElement);
+
+    // WebGL context loss safety
+    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    });
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+    });
+
+    // Scene, sky & horizon fog
+    this.scene = new THREE.Scene();
+    const skyColor = new THREE.Color(0x88ccf8);
+    this.scene.background = skyColor;
+    this.scene.fog = new THREE.FogExp2(0xa5daf9, 0.0032);
+
+    // Procedural Studio Environment Map (RoomEnvironment)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    // Camera
+    const aspect = (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(62, aspect, 0.25, 650);
+
+    // Three-point outdoor golden daylight rig
+    this.hemiLight = new THREE.HemisphereLight(0xc7ebff, 0x475569, 0.78);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.95);
+    this.sunLight.position.set(45, 72, 38);
+    this.sunLight.castShadow = !this.isSoftwareGl;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    const d = 55;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.camera.near = 5;
+    this.sunLight.shadow.camera.far = 175;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.02;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.45);
+    this.rimLight.position.set(-40, 28, -45);
+    this.scene.add(this.rimLight);
+
+    // Sun, Moon, Starfield
+    this.sunDisc = new THREE.Mesh(
+      new THREE.SphereGeometry(10, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xfff3c4, fog: false })
+    );
+    this.scene.add(this.sunDisc);
+
+    this.moonDisc = new THREE.Mesh(
+      new THREE.SphereGeometry(7.5, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xe2e8f0, fog: false })
+    );
+    this.scene.add(this.moonDisc);
+
+    const starCount = 420;
+    const starPos = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(0.12 + Math.random() * 0.88);
+      const r = 480;
+      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPos[i * 3 + 1] = r * Math.cos(phi);
+      starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    this.starMat = new THREE.PointsMaterial({
+      color: 0xf8fafc,
+      size: 2.2,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0,
+      fog: false,
+      depthWrite: false,
+    });
+    this.starField = new THREE.Points(starGeo, this.starMat);
+    this.scene.add(this.starField);
+
+    // Player-local night streetlamp light pool (zero per-lamp GPU overload)
+    for (let i = 0; i < 3; i++) {
+      const pl = new THREE.PointLight(0xffcf70, 0, 22, 1.5);
+      pl.position.set(0, 5.4, 0);
+      this.scene.add(pl);
+      this.streetLampLights.push(pl);
+    }
+
+    // Active vehicle night headlight beam
+    this.vehicleHeadlight = new THREE.SpotLight(0xfef9c3, 0, 42, Math.PI * 0.24, 0.55, 1.3);
+    this.scene.add(this.vehicleHeadlight);
+    this.scene.add(this.vehicleHeadlight.target);
+
+    // Rain streaks system (pre-allocated buffer)
+    this.rainPositions = new Float32Array(this.rainDropsCount * 2 * 3);
+    this.rainOffsets = new Float32Array(this.rainDropsCount * 3);
+    for (let i = 0; i < this.rainDropsCount; i++) {
+      this.rainOffsets[i * 3] = (Math.random() - 0.5) * 38;
+      this.rainOffsets[i * 3 + 1] = Math.random() * 22;
+      this.rainOffsets[i * 3 + 2] = (Math.random() - 0.5) * 38;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    this.rainMat = new THREE.LineBasicMaterial({
+      color: 0xcbe7ff,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, this.rainMat);
+    this.rainLines.frustumCulled = false;
+    this.rainLines.visible = false;
+    this.scene.add(this.rainLines);
+
+    // Ground rain splash droplets
+    const splashCount = 160;
+    this.splashPositions = new Float32Array(splashCount * 3);
+    this.splashLife = new Float32Array(splashCount);
+    for (let i = 0; i < splashCount; i++) {
+      this.splashLife[i] = Math.random();
+    }
+    const splashGeo = new THREE.BufferGeometry();
+    splashGeo.setAttribute('position', new THREE.BufferAttribute(this.splashPositions, 3));
+    this.splashMat = new THREE.PointsMaterial({
+      color: 0xdbeafe,
+      size: 0.14,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    });
+    this.splashPoints = new THREE.Points(splashGeo, this.splashMat);
+    this.splashPoints.frustumCulled = false;
+    this.splashPoints.visible = false;
+    this.scene.add(this.splashPoints);
+
+    // Build City World
+    const maxAnisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    this.world = buildCityWorld(this.scene, maxAnisotropy);
+
+    // Plaza fountain water droplets
+    if (this.world.fountainCenters.length > 0) {
+      const fCount = 120 * this.world.fountainCenters.length;
+      this.fountainPositions = new Float32Array(fCount * 3);
+      this.fountainVelocities = new Float32Array(fCount * 3);
+      for (let i = 0; i < fCount; i++) {
+        const fc = this.world.fountainCenters[i % this.world.fountainCenters.length];
+        const ang = Math.random() * Math.PI * 2;
+        const speed = 0.45 + Math.random() * 0.9;
+        this.fountainPositions[i * 3] = fc.x + Math.cos(ang) * 0.25;
+        this.fountainPositions[i * 3 + 1] = 1.4 + Math.random() * 1.8;
+        this.fountainPositions[i * 3 + 2] = fc.z + Math.sin(ang) * 0.25;
+        this.fountainVelocities[i * 3] = Math.cos(ang) * speed;
+        this.fountainVelocities[i * 3 + 1] = 2.4 + Math.random() * 2.2;
+        this.fountainVelocities[i * 3 + 2] = Math.sin(ang) * speed;
+      }
+      const fGeo = new THREE.BufferGeometry();
+      fGeo.setAttribute('position', new THREE.BufferAttribute(this.fountainPositions, 3));
+      const fMat = new THREE.PointsMaterial({
+        color: 0xe0f2fe,
+        size: 0.14,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      });
+      this.fountainPoints = new THREE.Points(fGeo, fMat);
+      this.fountainPoints.frustumCulled = false;
+      this.scene.add(this.fountainPoints);
+    }
+
+    // Contact shadow texture shared across actors
+    const shadowTex = createContactShadowTexture();
+
+    // Main Playable Hero Character (Skeletal Rig + AnimationMixer)
+    this.playerHero = new HeroCharacter(shadowTex, maxAnisotropy);
+    this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+    this.playerHero.group.rotation.y = this.playerHeading;
+    this.scene.add(this.playerHero.group);
+
+    // Subtle warm front key-fill for realistic facial planes & eye catchlights
+    this.heroFaceFillLight = new THREE.PointLight(0xffe7d1, 0.9, 6.5, 1.4);
+    this.heroFaceFillLight.position.set(this.playerX + 0.9, 2.05, this.playerZ + 1.4);
+    this.scene.add(this.heroFaceFillLight);
+
+    // Spawn Vehicles (parked hero cars + AI traffic + police with real human drivers)
+    this.spawnVehicles(shadowTex, maxAnisotropy);
+
+    // Spawn Pedestrians (real external GLB human characters)
+    this.spawnPedestrians(shadowTex, maxAnisotropy);
+
+    // Spawn seated distinctive player hero driver figure for driving mode
+    this.playerDriverMount.userData.keepDriverMount = true;
+    spawnExternalNpcInstance('hero', maxAnisotropy, {
+      initialState: 'drive',
+    })
+      .then((inst) => {
+        if (this.disposed) {
+          inst.dispose();
+          return;
+        }
+        this.playerDriverNpc = inst;
+        this.playerDriverMount.add(inst.root);
+      })
+      .catch(() => {
+        // Ignore if offline
+      });
+
+    // Spawn Cash & Health Collectibles
+    this.spawnCollectibles();
+
+    // Pre-compile shaders on hardware GPUs
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    // Bind events
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+
+    this.emitHud();
+    this.clock.start();
+    this.tick();
+  }
+
+  private loadProgress(): SavedProgress {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SavedProgress>;
+        return {
+          bestCash: typeof parsed.bestCash === 'number' ? parsed.bestCash : 500,
+          missionsCompleted: typeof parsed.missionsCompleted === 'number' ? parsed.missionsCompleted : 0,
+          stuntsCompleted: typeof parsed.stuntsCompleted === 'number' ? parsed.stuntsCompleted : 0,
+          muted: Boolean(parsed.muted),
+        };
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return { bestCash: 500, missionsCompleted: 0, stuntsCompleted: 0, muted: false };
+  }
+
+  private saveProgress(): void {
+    try {
+      const payload: SavedProgress = {
+        bestCash: this.cash,
+        missionsCompleted: this.missionsCompleted,
+        stuntsCompleted: this.stuntsCompleted,
+        muted: this.sound.isMuted(),
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private spawnVehicles(shadowTex: THREE.Texture, maxAnisotropy: number): void {
+    const configs: Array<{
+      kind: VehicleKind;
+      color: number;
+      x: number;
+      z: number;
+      heading: number;
+      ai: boolean;
+      axis: 'x' | 'z';
+      dir: 1 | -1;
+    }> = [
+      // Parked right near player spawn for instant GTA action
+      { kind: 'sports', color: 0xe11d48, x: -4.2, z: 12, heading: 0, ai: false, axis: 'z', dir: 1 },
+      { kind: 'muscle', color: 0xf59e0b, x: 4.2, z: 24, heading: Math.PI, ai: false, axis: 'z', dir: -1 },
+      { kind: 'suv', color: 0x1e293b, x: 40, z: 18, heading: 0, ai: false, axis: 'z', dir: 1 },
+      { kind: 'sports', color: 0x06b6d4, x: -40, z: -26, heading: Math.PI / 2, ai: false, axis: 'x', dir: 1 },
+      { kind: 'police', color: 0x111827, x: 3.5, z: -36, heading: Math.PI, ai: false, axis: 'z', dir: -1 },
+      // AI Traffic Cars cruising city avenues
+      { kind: 'taxi', color: 0xfacc15, x: 3.2, z: -70, heading: 0, ai: true, axis: 'z', dir: 1 },
+      { kind: 'taxi', color: 0xfacc15, x: -3.2, z: 75, heading: Math.PI, ai: true, axis: 'z', dir: -1 },
+      { kind: 'sports', color: 0x2563eb, x: 43.2, z: -55, heading: 0, ai: true, axis: 'z', dir: 1 },
+      { kind: 'suv', color: 0x475569, x: -43.2, z: 50, heading: Math.PI, ai: true, axis: 'z', dir: -1 },
+      { kind: 'muscle', color: 0xea580c, x: -65, z: 3.2, heading: Math.PI / 2, ai: true, axis: 'x', dir: 1 },
+      { kind: 'taxi', color: 0xfacc15, x: 75, z: -43.2, heading: -Math.PI / 2, ai: true, axis: 'x', dir: -1 },
+      { kind: 'suv', color: 0x0f766e, x: -75, z: 83.2, heading: Math.PI / 2, ai: true, axis: 'x', dir: 1 },
+      { kind: 'police', color: 0x111827, x: 83.2, z: 45, heading: 0, ai: true, axis: 'z', dir: 1 },
+      { kind: 'police', color: 0x111827, x: -83.2, z: -45, heading: Math.PI, ai: true, axis: 'z', dir: -1 },
+    ];
+
+    const driverRoles: NpcRole[] = ['man', 'woman', 'elder_man', 'elder_woman'];
+
+    configs.forEach((cfg, idx) => {
+      const rig = createVehicleModel(cfg.kind, cfg.color, shadowTex, this.isSoftwareGl);
+      rig.group.position.set(cfg.x, 0, cfg.z);
+      rig.group.rotation.y = cfg.heading;
+      this.scene.add(rig.group);
+
+      const actor: VehicleActor = {
+        id: idx,
+        kind: cfg.kind,
+        rig,
+        x: cfg.x,
+        y: 0,
+        z: cfg.z,
+        vy: 0,
+        heading: cfg.heading,
+        speed: cfg.ai ? 11 + (idx % 3) * 2.5 : 0,
+        steerAngle: 0,
+        wheelSpin: 0,
+        isPolice: cfg.kind === 'police',
+        aiDriven: cfg.ai,
+        aiAxis: cfg.axis,
+        aiDir: cfg.dir,
+        aiTargetSpeed: 12 + (idx % 3) * 2.2,
+        stunTimer: 0,
+        sirenPhase: idx * 1.3,
+        hasTransparentCabin: true,
+      };
+
+      // Seat a real 3D human driver inside AI traffic & active police cruisers
+      if (cfg.ai) {
+        const driverRole: NpcRole =
+          cfg.kind === 'police'
+            ? idx % 2 === 0
+              ? 'police_man'
+              : 'police_woman'
+            : driverRoles[idx % driverRoles.length];
+        const mount = new THREE.Group();
+        mount.userData.keepDriverMount = true;
+        this.positionDriverMount(mount, rig);
+        rig.group.add(mount);
+        actor.driverMount = mount;
+
+        spawnExternalNpcInstance(driverRole, maxAnisotropy, {
+          initialState: 'drive',
+          variantIndex: idx,
+        })
+          .then((inst) => {
+            if (this.disposed) {
+              inst.dispose();
+              return;
+            }
+            actor.driverNpc = inst;
+            mount.add(inst.root);
+            mount.visible = actor.hasTransparentCabin && this.activeVehicle !== actor;
+          })
+          .catch(() => {
+            // Keep vehicle running cleanly if network unavailable
+          });
+      }
+
+      // Upgrade vehicle exterior asynchronously with real 3D internet GLB model
+      upgradeVehicleWithExternalGlb(
+        rig,
+        cfg.kind,
+        cfg.color,
+        this.isSoftwareGl,
+        maxAnisotropy,
+        () => this.disposed,
+        (items) => {
+          this.vehicleDisposables.push(...items);
+        }
+      )
+        .then(({ hasTransparentCabin }) => {
+          if (this.disposed) return;
+          actor.hasTransparentCabin = hasTransparentCabin;
+          if (actor.driverMount) {
+            this.positionDriverMount(actor.driverMount, rig);
+            actor.driverMount.visible =
+              hasTransparentCabin && this.activeVehicle !== actor;
+          }
+          if (this.activeVehicle === actor) {
+            this.playerDriverMount.visible = hasTransparentCabin;
+            if (hasTransparentCabin) {
+              this.positionDriverMount(this.playerDriverMount, rig);
+            }
+          }
+        })
+        .catch(() => {
+          // Keep detailed procedural vehicle fallback if offline
+        });
+
+      this.vehicles.push(actor);
+    });
+  }
+
+  private spawnPedestrians(shadowTex: THREE.Texture, maxAnisotropy: number): void {
+    const jackets = [0xef4444, 0x3b82f6, 0x10b981, 0xf59e0b, 0x6366f1, 0xf43f5e, 0x0ea5e9];
+    const pants = [0x1e293b, 0x334155, 0x1f2937, 0x3f3f46];
+    const skins = [0xe6b89c, 0xd49a73, 0xa87050, 0xf0c9b0];
+
+    const roles: NpcRole[] = [
+      'woman',
+      'police_man',
+      'kid_boy',
+      'elder_man',
+      'man',
+      'kid_girl',
+      'elder_woman',
+      'police_woman',
+      'woman',
+      'man',
+      'kid_boy',
+      'elder_man',
+    ];
+
+    const spots: Array<[number, number, 'x' | 'z', 1 | -1]> = [
+      [-7.2, 10, 'z', 1],
+      [7.2, -25, 'z', -1],
+      [-32.8, 35, 'z', 1],
+      [47.2, -40, 'z', -1],
+      [15, 7.2, 'x', 1],
+      [-45, -7.2, 'x', -1],
+      [60, 47.2, 'x', 1],
+      [-60, -47.2, 'x', -1],
+      [7.2, 65, 'z', -1],
+      [-87.2, 20, 'z', 1],
+      [87.2, -20, 'z', -1],
+      [-15, 87.2, 'x', 1],
+    ];
+
+    spots.forEach(([x, z, axis, dir], i) => {
+      const rig = createCharacterModel(
+        jackets[i % jackets.length],
+        pants[i % pants.length],
+        skins[i % skins.length],
+        i % 3 === 0,
+        shadowTex
+      );
+      rig.group.position.set(x, 0.14, z);
+      this.scene.add(rig.group);
+
+      const role = roles[i % roles.length];
+      const pedActor: PedActor = {
+        rig,
+        persona: createNpcPersona(role, i),
+        x,
+        y: 0.14,
+        z,
+        vx: 0,
+        vz: 0,
+        heading: axis === 'z' ? (dir > 0 ? 0 : Math.PI) : dir > 0 ? Math.PI / 2 : -Math.PI / 2,
+        walkPhase: i * 0.9,
+        axis,
+        dir,
+        knockTimer: 0,
+        scaredTimer: 0,
+        inConversation: false,
+      };
+      this.peds.push(pedActor);
+
+      spawnExternalNpcInstance(role, maxAnisotropy, {
+        variantIndex: i,
+        initialState: 'walk',
+        startOffset: i * 0.37,
+      })
+        .then((inst) => {
+          if (this.disposed) {
+            inst.dispose();
+            return;
+          }
+          pedActor.externalNpc = inst;
+          rig.torso.visible = false;
+          rig.leftLeg.visible = false;
+          rig.rightLeg.visible = false;
+          rig.group.add(inst.root);
+        })
+        .catch(() => {
+          // Keep procedural fallback NPC if offline
+        });
+    });
+  }
+
+  private spawnCollectibles(): void {
+    const spots: Array<{ x: number; z: number; type: 'cash' | 'health'; value: number }> = [
+      { x: 20, z: 26, type: 'cash', value: 250 },
+      { x: -20, z: -26, type: 'cash', value: 250 },
+      { x: 0, z: -72, type: 'cash', value: 350 },
+      { x: 40, z: 72, type: 'cash', value: 350 },
+      { x: -80, z: 12, type: 'cash', value: 300 },
+      { x: 80, z: -52, type: 'cash', value: 300 },
+      { x: -120, z: -120, type: 'cash', value: 500 },
+      { x: 120, z: 120, type: 'cash', value: 500 },
+      { x: 0, z: 40, type: 'health', value: 45 },
+      { x: -40, z: -40, type: 'health', value: 45 },
+      { x: 80, z: 40, type: 'health', value: 45 },
+    ];
+
+    spots.forEach((sp) => {
+      const mesh = createCollectibleModel(sp.type);
+      mesh.position.set(sp.x, 0, sp.z);
+      this.scene.add(mesh);
+      this.collectibles.push({
+        type: sp.type,
+        mesh,
+        x: sp.x,
+        z: sp.z,
+        value: sp.value,
+        cooldown: 0,
+      });
+    });
+  }
+
+  private spawnNextMission(): void {
+    const missionSpots = [
+      { x: 80, z: 80, title: 'توصيل سريع · الميناء', reward: 750 },
+      { x: -80, z: -80, title: 'سباق حي النخيل', reward: 800 },
+      { x: 120, z: -40, title: 'نقطة الكورنيش الشرقية', reward: 900 },
+      { x: -120, z: 40, title: 'مهمة الساحل الغربي', reward: 850 },
+      { x: 0, z: -120, title: 'تحدي البوابة الشمالية', reward: 950 },
+      { x: 40, z: -80, title: 'صفقة وسط المدينة', reward: 700 },
+    ];
+
+    // Pick a spot at least 60m away from player
+    const candidates = missionSpots.filter(
+      (s) => Math.hypot(s.x - this.playerX, s.z - this.playerZ) > 55
+    );
+    const chosen = candidates[Math.floor(Math.random() * candidates.length)] || missionSpots[0];
+
+    this.mission = {
+      title: chosen.title,
+      description: 'اتجه إلى العمود الذهبي على الخريطة',
+      targetX: chosen.x,
+      targetZ: chosen.z,
+      reward: chosen.reward,
+      timeLeft: 75,
+      active: true,
+    };
+
+    this.world.missionBeacon.position.set(chosen.x, 0, chosen.z);
+    this.world.missionBeacon.visible = true;
+    this.showToast(`مهمة جديدة: ${chosen.title} (+$${chosen.reward})`);
+  }
+
+  public startGame(): void {
+    this.sound.unlock();
+    this.started = true;
+    this.paused = false;
+    this.playerHeading = Math.PI;
+    this.cameraYaw = Math.PI;
+    this.previewAnim = 'idle';
+    if (!this.mission) {
+      this.spawnNextMission();
+    }
+    this.emitHud();
+  }
+
+  public toggleShowRig(): void {
+    this.showRig = !this.showRig;
+    this.playerHero.setShowRig(this.showRig);
+    this.emitHud();
+  }
+
+  public setPreviewAnim(anim: HeroAnimState): void {
+    this.previewAnim = anim;
+    if (anim === 'combat') {
+      this.playerHero.triggerCombatCombo();
+    }
+    this.emitHud();
+  }
+
+  public toggleCrouch(): void {
+    if (this.activeVehicle) return;
+    this.crouching = !this.crouching;
+    this.emitHud();
+  }
+
+  public toggleTitleZoomFace(): void {
+    this.titleZoomFace = !this.titleZoomFace;
+    this.emitHud();
+  }
+
+  public togglePause(): void {
+    if (!this.started) return;
+    this.paused = !this.paused;
+    this.emitHud();
+  }
+
+  public toggleMute(): void {
+    this.sound.unlock();
+    const next = !this.sound.isMuted();
+    this.sound.setMuted(next);
+    this.saveProgress();
+    this.emitHud();
+  }
+
+  public cycleCameraMode(): void {
+    const order: CameraMode[] = ['chase', 'far', 'cinematic'];
+    const idx = order.indexOf(this.cameraMode);
+    this.cameraMode = order[(idx + 1) % order.length];
+    const labels: Record<CameraMode, string> = {
+      chase: 'كاميرا قريبة',
+      far: 'كاميرا واسعة',
+      cinematic: 'كاميرا سينمائية',
+    };
+    this.showToast(labels[this.cameraMode]);
+    this.emitHud();
+  }
+
+  public cycleTimePreset(): void {
+    const order: TimeOfDayPreset[] = ['auto', 'day', 'sunset', 'night'];
+    const idx = order.indexOf(this.timePreset);
+    this.timePreset = order[(idx + 1) % order.length];
+    const labels: Record<TimeOfDayPreset, string> = {
+      auto: 'الوقت: دورة تلقائية (نهار / ليل)',
+      day: 'الوقت: نهار مشرق',
+      sunset: 'الوقت: غروب ذهبي',
+      night: 'الوقت: ليل مضاء',
+    };
+    this.showToast(labels[this.timePreset]);
+    this.emitHud();
+  }
+
+  public cycleWeatherPreset(): void {
+    const order: WeatherPreset[] = ['auto', 'clear', 'fog', 'rain', 'storm'];
+    const idx = order.indexOf(this.weatherPreset);
+    this.weatherPreset = order[(idx + 1) % order.length];
+    const labels: Record<WeatherPreset, string> = {
+      auto: 'الطقس: تغيّر تلقائي',
+      clear: 'الطقس: سماء صافية',
+      fog: 'الطقس: ضباب كثيف',
+      rain: 'الطقس: أمطار خفيفة',
+      storm: 'الطقس: عاصفة رعدية وأمطار',
+    };
+    this.showToast(labels[this.weatherPreset]);
+    this.emitHud();
+  }
+
+  public requestSitOrStand(): void {
+    this.sound.unlock();
+    this.input.sitRequested = true;
+  }
+
+  public requestEnterExit(): void {
+    this.sound.unlock();
+    this.input.enterExitRequested = true;
+  }
+
+  public triggerJumpOrHandbrake(): void {
+    this.sound.unlock();
+    this.input.jump = true;
+  }
+
+  public triggerAttack(): void {
+    this.sound.unlock();
+    this.input.attack = true;
+  }
+
+  public startNpcChat(): void {
+    if (!this.started || this.paused || this.activeVehicle || this.wasted) return;
+    const target = this.findNearestTalkableNpc(4.5);
+    if (!target) return;
+
+    if (this.activeChatPed && this.activeChatPed !== target) {
+      this.activeChatPed.inConversation = false;
+    }
+
+    this.activeChatPed = target;
+    this.activeBench = null;
+    target.inConversation = true;
+    target.heading = Math.atan2(this.playerX - target.x, this.playerZ - target.z);
+    target.rig.group.rotation.y = target.heading;
+
+    this.playerHeading = Math.atan2(target.x - this.playerX, target.z - this.playerZ);
+    this.playerHero.group.rotation.y = this.playerHeading;
+
+    this.input.moveX = 0;
+    this.input.moveY = 0;
+    this.input.sprint = false;
+    this.keys = {};
+    this.sound.unlock();
+    this.emitHud();
+  }
+
+  public endNpcChat(): void {
+    if (this.activeChatPed) {
+      this.activeChatPed.inConversation = false;
+      this.activeChatPed = null;
+      this.emitHud();
+    }
+  }
+
+  public showToast(msg: string): void {
+    this.toastMessage = msg;
+    this.toastTimer = 2.8;
+  }
+
+  private handleResize = (): void => {
+    if (this.disposed) return;
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
+    );
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') {
+      if (e.code === 'Escape' && this.activeChatPed) {
+        this.endNpcChat();
+      }
+      return;
+    }
+
+    if (e.code === 'Escape' && this.activeChatPed) {
+      this.endNpcChat();
+      return;
+    }
+
+    if (this.activeChatPed) return;
+
+    this.keys[e.code] = true;
+    if (e.code === 'KeyG') {
+      this.requestSitOrStand();
+    }
+    if (e.code === 'KeyF' || e.code === 'KeyE') {
+      if (!this.activeVehicle && !this.findNearestVehicle(4.4) && (this.activeBench || this.findNearestBench(2.4))) {
+        this.requestSitOrStand();
+      } else {
+        this.requestEnterExit();
+      }
+    }
+    if (e.code === 'KeyT') {
+      this.startNpcChat();
+    }
+    if (e.code === 'KeyC') {
+      this.toggleCrouch();
+    }
+    if (e.code === 'KeyV') {
+      this.cycleCameraMode();
+    }
+    if (e.code === 'KeyH' && this.activeVehicle) {
+      this.sound.unlock();
+      this.sound.playHorn();
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.keys[e.code] = false;
+  };
+
+  private tick = (): void => {
+    if (this.disposed) return;
+    const rawDt = this.clock.getDelta();
+    const dt = Math.min(rawDt, 0.05);
+
+    if (!this.contextLost) {
+      this.update(dt);
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) return;
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private update(dt: number): void {
+    // Ocean animation & mission beacon spin even on title screen
+    this.world.oceanUniforms.uTime.value += dt;
+    if (this.world.missionBeacon.visible) {
+      this.world.missionBeacon.rotation.y += dt * 1.4;
+    }
+
+    // Atmosphere, Day/Night cycle, Rain, Fog & Fountain water droplets
+    this.updateAtmosphereAndWeather(dt, !this.paused && this.started);
+
+    // Toast countdown
+    if (this.toastTimer > 0) {
+      this.toastTimer -= dt;
+      if (this.toastTimer <= 0) {
+        this.toastMessage = null;
+      }
+    }
+
+    // If on title screen, showcase the realistic Hero Character from the front with drag-orbit & face zoom
+    if (!this.started) {
+      this.playerHero.group.visible = true;
+      this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+      this.playerHero.group.rotation.y = this.playerHeading;
+      this.playerHero.setMotionState(this.previewAnim === 'combat' ? 'idle' : this.previewAnim, dt);
+
+      if (Math.abs(this.input.cameraDeltaX) > 0.0001 || Math.abs(this.input.cameraDeltaY) > 0.0001) {
+        this.titleOrbitYaw -= this.input.cameraDeltaX;
+        this.titleOrbitPitch = THREE.MathUtils.clamp(
+          this.titleOrbitPitch + this.input.cameraDeltaY,
+          -0.25,
+          0.55
+        );
+        this.input.cameraDeltaX = 0;
+        this.input.cameraDeltaY = 0;
+      } else {
+        // Gentle subtle idle showcase oscillation around the front (-0.45..+0.45 rad)
+        this.titleOrbitYaw += Math.sin(this.clock.elapsedTime * 0.45) * dt * 0.08;
+      }
+
+      const targetRadius = this.titleZoomFace ? 0.62 : 2.35;
+      const targetLookY = this.titleZoomFace ? 1.71 : 1.04;
+      this.titleCamRadius = THREE.MathUtils.damp(this.titleCamRadius, targetRadius, 7, dt);
+      this.titleLookY = THREE.MathUtils.damp(this.titleLookY, targetLookY, 7, dt);
+
+      const camY =
+        this.titleLookY + Math.sin(this.titleOrbitPitch) * this.titleCamRadius + (this.titleZoomFace ? 0.02 : 0.22);
+      const horizR = Math.cos(this.titleOrbitPitch) * this.titleCamRadius;
+
+      this.camera.position.set(
+        this.playerX + Math.sin(this.titleOrbitYaw) * horizR,
+        camY,
+        this.playerZ + Math.cos(this.titleOrbitYaw) * horizR
+      );
+      this.camera.lookAt(this.playerX, this.titleLookY, this.playerZ);
+
+      this.heroFaceFillLight.intensity = 0.65;
+      this.heroFaceFillLight.position.set(this.playerX + 0.85, 1.98, this.playerZ + 1.25);
+      return;
+    }
+    this.heroFaceFillLight.intensity = 0.35;
+    this.heroFaceFillLight.position.set(
+      this.playerX + Math.sin(this.playerHeading) * 1.1,
+      this.playerY + 1.85,
+      this.playerZ + Math.cos(this.playerHeading) * 1.1
+    );
+
+    if (this.paused) {
+      this.sound.updateContinuous(dt, false, 0, false, 0, true);
+      return;
+    }
+
+    if (this.activeChatPed) {
+      this.sound.updateContinuous(dt, false, 0, false, 0, true);
+      this.playerHero.setMotionState('idle', dt);
+      if (this.activeChatPed.externalNpc) {
+        setExternalNpcAnimState(this.activeChatPed.externalNpc, 'idle', dt);
+      }
+      this.activeChatPed.heading = Math.atan2(
+        this.playerX - this.activeChatPed.x,
+        this.playerZ - this.activeChatPed.z
+      );
+      this.activeChatPed.rig.group.rotation.y = this.activeChatPed.heading;
+
+      if (Math.abs(this.input.cameraDeltaX) > 0.0001 || Math.abs(this.input.cameraDeltaY) > 0.0001) {
+        this.cameraYaw -= this.input.cameraDeltaX;
+        this.cameraPitch = THREE.MathUtils.clamp(
+          this.cameraPitch + this.input.cameraDeltaY,
+          0.08,
+          0.85
+        );
+        this.input.cameraDeltaX = 0;
+        this.input.cameraDeltaY = 0;
+      }
+
+      const midX = (this.playerX + this.activeChatPed.x) * 0.5;
+      const midZ = (this.playerZ + this.activeChatPed.z) * 0.5;
+      const chatDist = 4.1;
+      const chatPitch = THREE.MathUtils.clamp(this.cameraPitch, 0.12, 0.48);
+      // Look slightly lower so both characters sit cleanly in the upper 75% of the screen
+      const lookY = this.playerY + 1.05;
+
+      _camDesired.set(
+        midX + Math.sin(this.cameraYaw) * Math.cos(chatPitch) * chatDist,
+        Math.max(1.1, lookY + Math.sin(chatPitch) * chatDist + 0.35),
+        midZ + Math.cos(this.cameraYaw) * Math.cos(chatPitch) * chatDist
+      );
+      this.camera.position.lerp(_camDesired, 1 - Math.exp(-9 * dt));
+      _camLookTarget.set(midX, lookY, midZ);
+      this.camera.lookAt(_camLookTarget);
+      return;
+    }
+
+    // Wasted respawn handling
+    if (this.wasted) {
+      this.wastedTimer -= dt;
+      this.sound.updateContinuous(dt, false, 0, false, 0, true);
+      if (this.wastedTimer <= 0) {
+        this.respawnPlayer();
+      }
+      this.emitHud();
+      return;
+    }
+
+    // Process camera drag deltas
+    if (Math.abs(this.input.cameraDeltaX) > 0.0001 || Math.abs(this.input.cameraDeltaY) > 0.0001) {
+      this.cameraYaw -= this.input.cameraDeltaX;
+      this.cameraPitch = THREE.MathUtils.clamp(
+        this.cameraPitch + this.input.cameraDeltaY,
+        0.12,
+        1.05
+      );
+      this.input.cameraDeltaX = 0;
+      this.input.cameraDeltaY = 0;
+    }
+
+    // Combine touch + keyboard inputs
+    const kbX = (this.keys['KeyD'] || this.keys['ArrowRight'] ? 1 : 0) - (this.keys['KeyA'] || this.keys['ArrowLeft'] ? 1 : 0);
+    const kbY = (this.keys['KeyW'] || this.keys['ArrowUp'] ? 1 : 0) - (this.keys['KeyS'] || this.keys['ArrowDown'] ? 1 : 0);
+    const joyX = Math.abs(this.input.moveX) > 0.05 ? this.input.moveX : kbX;
+    const joyY = Math.abs(this.input.moveY) > 0.05 ? this.input.moveY : kbY;
+
+    const sprint = this.input.sprint || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']);
+    const jumpPressed = this.input.jump || (Boolean(this.keys['Space']) && !this.prevJumpKey);
+    this.prevJumpKey = Boolean(this.keys['Space']);
+    this.input.jump = false;
+
+    const attackPressed = this.input.attack || Boolean(this.keys['KeyJ'] || this.keys['Enter']);
+    this.input.attack = false;
+
+    const gas = this.input.gas || Boolean(this.keys['KeyW'] || this.keys['ArrowUp']);
+    const brake = this.input.brake || Boolean(this.keys['KeyS'] || this.keys['ArrowDown']);
+    const nitroPressed = this.input.nitro || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']);
+    const handbrake = Boolean(this.keys['Space']);
+
+    if (this.input.horn && !this.prevHornState && this.activeVehicle) {
+      this.sound.playHorn();
+    }
+    this.prevHornState = this.input.horn;
+
+    // Handle sit / stand bench request
+    if (this.input.sitRequested) {
+      this.input.sitRequested = false;
+      if (!this.activeVehicle) {
+        this.handleSitOrStand();
+      }
+    }
+
+    // Handle enter / exit vehicle request
+    if (this.input.enterExitRequested) {
+      this.input.enterExitRequested = false;
+      this.handleEnterOrExitVehicle();
+    }
+
+    // Update Player (On Foot vs Driving)
+    let isNitroActive = false;
+    if (this.activeVehicle) {
+      isNitroActive = this.updatePlayerDriving(dt, this.activeVehicle, joyX, gas, brake, nitroPressed, handbrake);
+    } else {
+      this.updatePlayerOnFoot(dt, joyX, joyY, sprint, jumpPressed, attackPressed);
+    }
+
+    // Update other Vehicles (AI traffic & Police chase)
+    this.updateOtherVehicles(dt);
+
+    // Update Pedestrians
+    this.updatePedestrians(dt);
+
+    // Update Collectibles
+    this.updateCollectibles(dt);
+
+    // Update Mission
+    this.updateMission(dt);
+
+    // Update Wanted level cooldown
+    if (this.wantedLevel > 0) {
+      this.wantedCooldown -= dt;
+      if (this.wantedCooldown <= 0) {
+        this.wantedLevel = Math.max(0, this.wantedLevel - 1);
+        this.wantedCooldown = 14;
+        if (this.wantedLevel === 0) {
+          this.showToast('تم الهروب من الشرطة!');
+        }
+      }
+    }
+
+    // Update Third-Person Camera
+    this.updateCamera(dt, isNitroActive);
+
+    // Update Continuous Web Audio (Engine, Siren, Rain, Plaza Fountain)
+    const speedRatio = this.activeVehicle
+      ? Math.abs(this.activeVehicle.speed) / VEHICLE_TOP_SPEED[this.activeVehicle.kind]
+      : 0;
+    let fountainProx = 0;
+    for (const fc of this.world.fountainCenters) {
+      const distF = Math.hypot(fc.x - this.playerX, fc.z - this.playerZ);
+      fountainProx = Math.max(fountainProx, Math.max(0, 1 - distF / 22));
+    }
+    this.sound.updateContinuous(
+      dt,
+      Boolean(this.activeVehicle),
+      speedRatio,
+      isNitroActive,
+      this.wantedLevel,
+      false,
+      this.rainIntensity,
+      fountainProx
+    );
+
+    // Throttle React HUD state emits to ~15Hz for smooth UI without overhead
+    this.hudEmitTimer += dt;
+    if (this.hudEmitTimer >= 0.065) {
+      this.hudEmitTimer = 0;
+      this.emitHud();
+    }
+  }
+
+  private findNearestVehicle(maxDist = 4.2): VehicleActor | null {
+    let best: VehicleActor | null = null;
+    let bestDist = maxDist;
+    for (const v of this.vehicles) {
+      if (v === this.activeVehicle) continue;
+      const d = Math.hypot(v.x - this.playerX, v.z - this.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  private findNearestBench(maxDist = 2.4): BenchSpot | null {
+    if (this.activeVehicle || this.wasted) return null;
+    let best: BenchSpot | null = null;
+    let bestDist = maxDist;
+    for (const b of this.world.benches) {
+      const d = Math.hypot(b.x - this.playerX, b.z - this.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  private handleSitOrStand(): void {
+    if (this.activeBench) {
+      const b = this.activeBench;
+      this.playerX = b.x + Math.sin(b.heading) * 0.72;
+      this.playerZ = b.z + Math.cos(b.heading) * 0.72;
+      this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
+      this.playerVy = 0;
+      this.activeBench = null;
+      this.sound.playSit();
+      this.emitHud();
+      return;
+    }
+
+    const nearest = this.findNearestBench(2.4);
+    if (nearest) {
+      this.crouching = false;
+      this.activeBench = nearest;
+      this.playerX = nearest.x + Math.sin(nearest.heading) * 0.06;
+      this.playerZ = nearest.z + Math.cos(nearest.heading) * 0.06;
+      this.playerY = nearest.y + 0.02;
+      this.playerVy = 0;
+      this.playerHeading = nearest.heading;
+      this.sound.playSit();
+      this.showToast('جلست على المقعد — تحرّك أو اضغط وقوف للنهوض');
+      this.emitHud();
+    }
+  }
+
+  private findNearestTalkableNpc(maxDist = 4.5): PedActor | null {
+    if (this.activeVehicle || this.wasted) return null;
+    let best: PedActor | null = null;
+    let bestDist = maxDist;
+    for (const ped of this.peds) {
+      if (ped.knockTimer > 0) continue;
+      const d = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = ped;
+      }
+    }
+    return best;
+  }
+
+  private toNpcChatTarget(ped: PedActor | null): NpcChatTarget | null {
+    if (!ped) return null;
+    return {
+      id: ped.persona.id,
+      name: ped.persona.name,
+      roleLabel: ped.persona.roleLabel,
+      personality: ped.persona.personality,
+      backstory: ped.persona.backstory,
+      speakingStyle: ped.persona.speakingStyle,
+      voice: ped.persona.voice,
+      voiceStyle: ped.persona.voiceStyle,
+      greeting: ped.persona.greeting,
+      quickPrompts: ped.persona.quickPrompts,
+      scared: ped.scaredTimer > 0,
+    };
+  }
+
+  private handleEnterOrExitVehicle(): void {
+    if (this.activeVehicle) {
+      // Exit vehicle beside left door
+      const v = this.activeVehicle;
+      const sideX = Math.cos(v.heading) * -2.2;
+      const sideZ = -Math.sin(v.heading) * -2.2;
+      this.playerX = v.x + sideX;
+      this.playerZ = v.z + sideZ;
+      this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
+      this.playerVy = 0;
+      this.playerHeading = v.heading;
+      this.playerHero.group.visible = true;
+      this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+
+      v.rig.nitroFlames.forEach((f) => (f.visible = false));
+      if (this.playerDriverMount.parent === v.rig.group) {
+        v.rig.group.remove(this.playerDriverMount);
+      }
+      this.activeVehicle = null;
+      this.airTime = 0;
+      this.sound.playDoor();
+      this.emitHud();
+      return;
+    }
+
+    const nearest = this.findNearestVehicle(4.4);
+    if (nearest) {
+      this.activeBench = null;
+      this.activeVehicle = nearest;
+      nearest.aiDriven = false;
+      if (nearest.driverMount) {
+        nearest.driverMount.visible = false;
+      }
+      this.positionDriverMount(this.playerDriverMount, nearest.rig);
+      this.playerDriverMount.visible = nearest.hasTransparentCabin;
+      nearest.rig.group.add(this.playerDriverMount);
+
+      this.playerHero.group.visible = false;
+      this.sound.playDoor();
+      if (nearest.isPolice) {
+        this.raiseWanted(1, 'استوليت على سيارة شرطة!');
+      } else {
+        this.showToast(`ركبت ${VEHICLE_LABELS[nearest.kind]}`);
+      }
+      this.emitHud();
+    }
+  }
+
+  private positionDriverMount(mount: THREE.Group, rig: VehicleRig): void {
+    const roofY = rig.driverSeatPos.y + rig.cabinHeadroom;
+    const driverScale = THREE.MathUtils.clamp((roofY - 0.23) / 1.54, 0.56, 0.74);
+    const maxHeadTopY = roofY - 0.23;
+    const mountY = maxHeadTopY - 1.82 * driverScale;
+    mount.position.set(
+      rig.driverSeatPos.x,
+      mountY,
+      rig.driverSeatPos.z - 0.04
+    );
+    mount.scale.setScalar(driverScale);
+  }
+
+  private updatePlayerOnFoot(
+    dt: number,
+    joyX: number,
+    joyY: number,
+    sprint: boolean,
+    jumpPressed: boolean,
+    attackPressed: boolean
+  ): void {
+    const mag = Math.min(1, Math.hypot(joyX, joyY));
+
+    // Camera-relative movement direction
+    // Camera looks from (sin(yaw), cos(yaw)) toward target, so camera forward in XZ is (-sin(yaw), -cos(yaw))
+    const camFwdX = -Math.sin(this.cameraYaw);
+    const camFwdZ = -Math.cos(this.cameraYaw);
+    const camRightX = Math.cos(this.cameraYaw);
+    const camRightZ = -Math.sin(this.cameraYaw);
+
+    let moveWorldX = camRightX * joyX + camFwdX * joyY;
+    let moveWorldZ = camRightZ * joyX + camFwdZ * joyY;
+    const moveLen = Math.hypot(moveWorldX, moveWorldZ);
+
+    // Handle seated state on park bench
+    if (this.activeBench) {
+      if (moveLen > 0.25 || jumpPressed || attackPressed) {
+        this.handleSitOrStand();
+      } else {
+        this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+        this.playerHero.group.rotation.y = this.playerHeading;
+        this.playerHero.setMotionState('sit', dt);
+        return;
+      }
+    }
+
+    const isSprinting = sprint && moveLen > 0.08;
+    if (isSprinting || jumpPressed) {
+      this.crouching = false;
+    }
+
+    const maxSpeed = isSprinting ? 11.5 : this.crouching ? 3.5 : 6.8;
+    if (moveLen > 0.08) {
+      moveWorldX /= moveLen;
+      moveWorldZ /= moveLen;
+      const stepSpeed = maxSpeed * mag;
+      this.playerX += moveWorldX * stepSpeed * dt;
+      this.playerZ += moveWorldZ * stepSpeed * dt;
+
+      const targetHeading = Math.atan2(moveWorldX, moveWorldZ);
+      const diff = shortestAngleDiff(this.playerHeading, targetHeading);
+      this.playerHeading += diff * (1 - Math.exp(-14 * dt));
+    }
+
+    // Building & perimeter collision
+    const resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.45);
+    this.playerX = resolved.x;
+    this.playerZ = resolved.z;
+
+    // Ground & Jump gravity
+    const groundY = this.getGroundHeight(this.playerX, this.playerZ);
+    if (jumpPressed && this.playerY <= groundY + 0.06) {
+      this.playerVy = 8.4;
+      this.sound.playJump();
+    }
+    this.playerVy -= 22 * dt;
+    this.playerY += this.playerVy * dt;
+    if (this.playerY <= groundY) {
+      this.playerY = groundY;
+      this.playerVy = 0;
+    }
+
+    // Footstep sound cadence
+    const airborne = this.playerY > groundY + 0.14;
+    if (!airborne && moveLen > 0.12) {
+      this.footstepTimer -= dt;
+      if (this.footstepTimer <= 0) {
+        this.sound.playFootstep(this.rainIntensity > 0.2);
+        this.footstepTimer = sprint ? 0.3 : this.crouching ? 0.52 : 0.43;
+      }
+    } else {
+      this.footstepTimer = 0.08;
+    }
+
+    // Punch / Combat Combo
+    if (this.punchCooldown > 0) this.punchCooldown -= dt;
+    if (attackPressed && this.punchCooldown <= 0) {
+      this.punchTimer = 0.24;
+      this.punchCooldown = 0.34;
+      this.sound.playPunch();
+      this.playerHero.triggerCombatCombo();
+
+      // Check hits & nearby panic on pedestrians
+      for (const ped of this.peds) {
+        const dist = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
+        if (dist < 10) {
+          ped.scaredTimer = 6.0;
+        }
+        if (dist < 1.9 && ped.knockTimer <= 0) {
+          ped.knockTimer = 2.4;
+          const nx = (ped.x - this.playerX) / (dist || 1);
+          const nz = (ped.z - this.playerZ) / (dist || 1);
+          ped.vx = nx * 8.5;
+          ped.vz = nz * 8.5;
+          this.cash += 35;
+          this.raiseWanted(1, 'مشاجرة في الشارع!');
+          this.sound.playImpact(0.7);
+          this.saveProgress();
+        }
+      }
+    }
+    if (this.punchTimer > 0) this.punchTimer -= dt;
+
+    // Update Hero Transform & Skeletal AnimationMixer state
+    this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+    this.playerHero.group.rotation.y = this.playerHeading;
+
+    let motionState: HeroAnimState = this.crouching ? 'crouch' : 'idle';
+    if (airborne) {
+      motionState = 'jump';
+    } else if (moveLen > 0.08) {
+      if (this.crouching) {
+        motionState = 'crouchWalk';
+      } else {
+        motionState = sprint ? 'run' : 'walk';
+      }
+    }
+    this.playerHero.setMotionState(motionState, dt);
+  }
+
+  private updatePlayerDriving(
+    dt: number,
+    v: VehicleActor,
+    steerInput: number,
+    gas: boolean,
+    brake: boolean,
+    nitroPressed: boolean,
+    handbrake: boolean
+  ): boolean {
+    const topSpeed = VEHICLE_TOP_SPEED[v.kind];
+    const isNitro = nitroPressed && this.nitro > 4 && (gas || v.speed > 5);
+
+    if (isNitro) {
+      this.nitro = Math.max(0, this.nitro - 28 * dt);
+    } else {
+      this.nitro = Math.min(100, this.nitro + 10 * dt);
+    }
+
+    const effectiveMax = isNitro ? topSpeed * 1.42 : topSpeed;
+    const accel = (v.kind === 'sports' ? 28 : 22) * (isNitro ? 1.55 : 1);
+
+    if (gas) {
+      v.speed += accel * dt;
+    } else if (brake) {
+      if (v.speed > 1.5) {
+        v.speed -= 34 * dt; // Strong braking
+      } else {
+        v.speed -= 16 * dt; // Reverse
+      }
+    } else {
+      // Natural rolling resistance
+      v.speed *= Math.exp(-1.9 * dt);
+      if (Math.abs(v.speed) < 0.1) v.speed = 0;
+    }
+
+    if (handbrake) {
+      v.speed *= Math.exp(-4.5 * dt);
+    }
+
+    v.speed = THREE.MathUtils.clamp(v.speed, -13, effectiveMax);
+
+    // Steering response
+    const targetSteer = -steerInput * 0.55;
+    v.steerAngle += (targetSteer - v.steerAngle) * (1 - Math.exp(-14 * dt));
+
+    if (Math.abs(v.speed) > 0.4) {
+      const turnRate = (handbrake ? 2.8 : 2.15) * (v.speed >= 0 ? 1 : -1);
+      const speedFactor = Math.min(1, Math.abs(v.speed) / 8);
+      v.heading += v.steerAngle * turnRate * speedFactor * dt * 2.1;
+    }
+
+    // Move along vehicle forward (+Z in local vehicle frame -> sin(heading), cos(heading))
+    const fwdX = Math.sin(v.heading);
+    const fwdZ = Math.cos(v.heading);
+    const nextX = v.x + fwdX * v.speed * dt;
+    const nextZ = v.z + fwdZ * v.speed * dt;
+
+    // Collide with buildings
+    const colRadius = v.rig.width * 0.56;
+    const resolved = this.resolveCircleCollisions(nextX, nextZ, colRadius);
+    if (resolved.hit) {
+      const impact = Math.abs(v.speed);
+      if (impact > 11) {
+        this.sound.playImpact(Math.min(1, impact / 35));
+      }
+      v.speed *= 0.35;
+    }
+    v.x = resolved.x;
+    v.z = resolved.z;
+
+    // Ramp & gravity physics
+    const groundY = this.getGroundHeight(v.x, v.z);
+    const rampSlope = this.getRampSlopePitch(v.x, v.z, v.heading);
+
+    if (v.y <= groundY + 0.08 && v.vy <= 0) {
+      // Check if airborne previously -> Stunt landing!
+      if (this.airTime > 0.55) {
+        const bonus = Math.round(this.airTime * 220);
+        this.cash += bonus;
+        this.stuntsCompleted += 1;
+        this.sound.playCash();
+        this.showToast(`قفزة بهلوانية مذهلة! +$${bonus}`);
+        this.saveProgress();
+      }
+      this.airTime = 0;
+      v.y = groundY;
+      // Launch upward if speeding up a ramp
+      if (rampSlope > 0.05 && v.speed > 14) {
+        v.vy = v.speed * 0.36;
+      } else {
+        v.vy = 0;
+      }
+    } else {
+      this.airTime += dt;
+      v.vy -= 21 * dt;
+      v.y += v.vy * dt;
+      if (v.y <= groundY) {
+        v.y = groundY;
+      }
+    }
+
+    // Sync player position to vehicle
+    this.playerX = v.x;
+    this.playerY = v.y;
+    this.playerZ = v.z;
+    this.playerHeading = v.heading;
+
+    // Update Vehicle 3D transform & wheels
+    v.rig.group.position.set(v.x, v.y, v.z);
+    v.rig.group.rotation.y = v.heading;
+    v.rig.group.rotation.x = v.y > groundY + 0.25 ? THREE.MathUtils.clamp(-v.vy * 0.035, -0.32, 0.32) : -rampSlope;
+
+    v.wheelSpin += (v.speed / 0.38) * dt;
+    v.rig.wheels.forEach((w) => {
+      w.rotation.x = v.wheelSpin;
+    });
+    v.rig.frontWheelPivots.forEach((p) => {
+      p.rotation.y = v.steerAngle * 0.7;
+    });
+
+    // Brake light glow & nitro flame visibility
+    v.rig.taillights.forEach((tl) => {
+      const mat = tl.material as THREE.MeshStandardMaterial;
+      mat.emissiveIntensity = brake || handbrake ? 2.8 : 0.9;
+    });
+    v.rig.nitroFlames.forEach((fl) => {
+      fl.visible = isNitro;
+      if (isNitro) {
+        fl.scale.set(1, 1, 0.8 + Math.random() * 0.6);
+      }
+    });
+
+    // Police lightbar strobe if driving a police car
+    if (v.isPolice && v.rig.sirenRed && v.rig.sirenBlue) {
+      v.sirenPhase += dt * 12;
+      const rMat = v.rig.sirenRed.material as THREE.MeshStandardMaterial;
+      const bMat = v.rig.sirenBlue.material as THREE.MeshStandardMaterial;
+      const flash = Math.sin(v.sirenPhase) > 0;
+      rMat.emissiveIntensity = flash ? 2.8 : 0.3;
+      bMat.emissiveIntensity = flash ? 0.3 : 2.8;
+    }
+
+    if (this.playerDriverNpc && this.activeVehicle) {
+      this.playerDriverNpc.mixer.update(dt);
+    }
+
+    return isNitro;
+  }
+
+  private updateOtherVehicles(dt: number): void {
+    for (const v of this.vehicles) {
+      if (v === this.activeVehicle) continue;
+
+      if (v.driverNpc && v.driverMount?.visible) {
+        v.driverNpc.mixer.update(dt);
+      }
+
+      if (v.stunTimer > 0) {
+        v.stunTimer -= dt;
+        v.speed *= Math.exp(-3 * dt);
+      } else if (v.isPolice && this.wantedLevel > 0) {
+        // Police actively chases player!
+        const dx = this.playerX - v.x;
+        const dz = this.playerZ - v.z;
+        const dist = Math.hypot(dx, dz);
+
+        if (dist > 4.5) {
+          const desiredHeading = Math.atan2(dx, dz);
+          const diff = shortestAngleDiff(v.heading, desiredHeading);
+          v.heading += THREE.MathUtils.clamp(diff, -2.2 * dt, 2.2 * dt);
+          v.speed = THREE.MathUtils.lerp(v.speed, 22 + this.wantedLevel * 2.8, dt * 2);
+        } else {
+          v.speed *= 0.9;
+        }
+
+        // Strobe police lights
+        if (v.rig.sirenRed && v.rig.sirenBlue) {
+          v.sirenPhase += dt * 14;
+          const flash = Math.sin(v.sirenPhase) > 0;
+          (v.rig.sirenRed.material as THREE.MeshStandardMaterial).emissiveIntensity = flash ? 3.2 : 0.2;
+          (v.rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity = flash ? 0.2 : 3.2;
+        }
+      } else if (v.aiDriven) {
+        // Civilian traffic cruising along city avenues
+        v.speed = THREE.MathUtils.lerp(v.speed, v.aiTargetSpeed, dt * 1.5);
+        // Turn cleanly when reaching city bounds
+        if (Math.abs(v.x) > 122 || Math.abs(v.z) > 122) {
+          v.aiDir = (v.aiDir * -1) as 1 | -1;
+          v.heading += Math.PI;
+          v.x = THREE.MathUtils.clamp(v.x, -120, 120);
+          v.z = THREE.MathUtils.clamp(v.z, -120, 120);
+        } else {
+          // Occasional smooth intersection turn
+          const nearCrossX = this.world.roadCoords.some((r) => Math.abs(v.x - r) < 0.6);
+          const nearCrossZ = this.world.roadCoords.some((r) => Math.abs(v.z - r) < 0.6);
+          if (nearCrossX && nearCrossZ && Math.random() < 0.025) {
+            const turn = Math.random() > 0.5 ? Math.PI / 2 : -Math.PI / 2;
+            v.heading += turn;
+          }
+        }
+      } else {
+        // Parked vehicle friction
+        v.speed *= Math.exp(-3 * dt);
+      }
+
+      if (Math.abs(v.speed) > 0.08) {
+        const nx = v.x + Math.sin(v.heading) * v.speed * dt;
+        const nz = v.z + Math.cos(v.heading) * v.speed * dt;
+        const resolved = this.resolveCircleCollisions(nx, nz, 1.35);
+        if (resolved.hit) {
+          v.heading += Math.PI * 0.65;
+          v.speed *= 0.4;
+        }
+        v.x = resolved.x;
+        v.z = resolved.z;
+
+        v.wheelSpin += (v.speed / 0.38) * dt;
+        v.rig.wheels.forEach((w) => (w.rotation.x = v.wheelSpin));
+      }
+
+      // Vehicle-to-Player collision
+      if (this.activeVehicle) {
+        const pCar = this.activeVehicle;
+        const dx = pCar.x - v.x;
+        const dz = pCar.z - v.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 2.9 && dist > 0.01) {
+          const push = (2.9 - dist) * 0.5;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          pCar.x += nx * push;
+          pCar.z += nz * push;
+          v.x -= nx * push;
+          v.z -= nz * push;
+
+          const relSpeed = Math.abs(pCar.speed) + Math.abs(v.speed);
+          if (relSpeed > 9 && v.stunTimer <= 0) {
+            this.sound.playImpact(Math.min(1, relSpeed / 36));
+            v.stunTimer = 1.1;
+            pCar.speed *= 0.55;
+            if (v.isPolice) {
+              this.raiseWanted(1, 'صدمت دورية الشرطة!');
+            }
+          }
+        }
+      } else if (v.isPolice && this.wantedLevel > 0) {
+        // Police hitting player on foot damages player
+        const dist = Math.hypot(this.playerX - v.x, this.playerZ - v.z);
+        if (dist < 2.2 && Math.abs(v.speed) > 5) {
+          this.damagePlayer(18);
+          v.stunTimer = 1.5;
+        }
+      }
+
+      v.rig.group.position.set(v.x, v.y, v.z);
+      v.rig.group.rotation.y = v.heading;
+    }
+  }
+
+  private updatePedestrians(dt: number): void {
+    for (const ped of this.peds) {
+      if (ped.scaredTimer > 0) {
+        ped.scaredTimer = Math.max(0, ped.scaredTimer - dt);
+      }
+
+      if (ped.inConversation) {
+        if (ped.externalNpc) {
+          setExternalNpcAnimState(ped.externalNpc, 'idle', dt);
+        }
+        ped.rig.group.position.set(ped.x, ped.y, ped.z);
+        ped.rig.group.rotation.y = ped.heading;
+        continue;
+      }
+
+      if (ped.knockTimer > 0) {
+        ped.knockTimer -= dt;
+        ped.x += ped.vx * dt;
+        ped.z += ped.vz * dt;
+        ped.vx *= Math.exp(-5 * dt);
+        ped.vz *= Math.exp(-5 * dt);
+        ped.rig.group.rotation.x = -Math.PI * 0.45;
+        ped.rig.group.position.set(ped.x, 0.35, ped.z);
+        if (ped.externalNpc) {
+          setExternalNpcAnimState(ped.externalNpc, 'idle', dt);
+        }
+        continue;
+      }
+
+      ped.rig.group.rotation.x = 0;
+
+      // Nearby pedestrians panic & sprint away when scared or police chase is close
+      const distToPlayer = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
+      const isFleeing =
+        ped.scaredTimer > 0 || (this.wantedLevel > 0 && distToPlayer < 14);
+      const baseWalk = ped.externalNpc?.walkSpeed ?? 2.05;
+      const moveSpeed = isFleeing ? Math.max(4.1, baseWalk * 2.1) : baseWalk;
+
+      if (ped.axis === 'z') {
+        ped.z += ped.dir * moveSpeed * dt;
+        if (Math.abs(ped.z) > 128) {
+          ped.dir = (ped.dir * -1) as 1 | -1;
+        }
+        ped.heading = ped.dir > 0 ? 0 : Math.PI;
+      } else {
+        ped.x += ped.dir * moveSpeed * dt;
+        if (Math.abs(ped.x) > 128) {
+          ped.dir = (ped.dir * -1) as 1 | -1;
+        }
+        ped.heading = ped.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+      }
+
+      // Check if player's vehicle bumps pedestrian
+      if (this.activeVehicle && Math.abs(this.activeVehicle.speed) > 7) {
+        const dist = Math.hypot(ped.x - this.activeVehicle.x, ped.z - this.activeVehicle.z);
+        if (dist < 1.9) {
+          ped.knockTimer = 3.0;
+          ped.scaredTimer = 8.0;
+          ped.vx = Math.sin(this.activeVehicle.heading) * 10;
+          ped.vz = Math.cos(this.activeVehicle.heading) * 10;
+          this.sound.playImpact(0.6);
+          this.raiseWanted(1, 'مخالفة مرورية! انتبه للمشاة');
+        }
+      }
+
+      if (ped.externalNpc) {
+        const anim: NpcAnimState = isFleeing ? 'run' : 'walk';
+        setExternalNpcAnimState(ped.externalNpc, anim, dt);
+      } else {
+        ped.walkPhase += dt * (isFleeing ? 12 : 7);
+        const swing = Math.sin(ped.walkPhase) * (isFleeing ? 0.72 : 0.48);
+        ped.rig.leftLeg.rotation.x = swing;
+        ped.rig.rightLeg.rotation.x = -swing;
+        ped.rig.leftArm.rotation.x = -swing * 0.7;
+        ped.rig.rightArm.rotation.x = swing * 0.7;
+      }
+
+      ped.rig.group.position.set(ped.x, ped.y, ped.z);
+      ped.rig.group.rotation.y = ped.heading;
+    }
+  }
+
+  private updateCollectibles(dt: number): void {
+    const t = this.clock.elapsedTime;
+    for (const item of this.collectibles) {
+      if (item.cooldown > 0) {
+        item.cooldown -= dt;
+        if (item.cooldown <= 0) {
+          item.mesh.visible = true;
+        }
+        continue;
+      }
+
+      item.mesh.children[1].rotation.y += dt * 2.2;
+      if (item.mesh.children[2]) {
+        item.mesh.children[2].rotation.y += dt * 2.2;
+      }
+      const bob = Math.sin(t * 3 + item.x) * 0.16;
+      item.mesh.children.forEach((c, idx) => {
+        if (idx > 0) c.position.y = 0.9 + bob;
+      });
+
+      const pickupRadius = this.activeVehicle ? 2.6 : 1.5;
+      const dist = Math.hypot(item.x - this.playerX, item.z - this.playerZ);
+      if (dist < pickupRadius) {
+        item.mesh.visible = false;
+        item.cooldown = 25;
+        this.sound.playCash();
+        if (item.type === 'cash') {
+          this.cash += item.value;
+          this.showToast(`+$${item.value} أموال مجمعة`);
+          this.saveProgress();
+        } else {
+          this.health = Math.min(this.maxHealth, this.health + item.value);
+          this.showToast(`+${item.value} صحة`);
+        }
+      }
+    }
+  }
+
+  private updateMission(dt: number): void {
+    if (!this.mission) {
+      this.missionCooldown -= dt;
+      if (this.missionCooldown <= 0) {
+        this.spawnNextMission();
+      }
+      return;
+    }
+
+    this.mission.timeLeft -= dt;
+    const dist = Math.hypot(this.mission.targetX - this.playerX, this.mission.targetZ - this.playerZ);
+    if (dist < 4.5) {
+      const reward = this.mission.reward;
+      this.cash += reward;
+      this.missionsCompleted += 1;
+      this.sound.playMissionComplete();
+      this.showToast(`تمت المهمة بنجاح! +$${reward}`);
+      this.mission = null;
+      this.world.missionBeacon.visible = false;
+      this.missionCooldown = 4.0;
+      this.saveProgress();
+      return;
+    }
+
+    if (this.mission.timeLeft <= 0) {
+      this.showToast('انتهى وقت المهمة! تم تعيين هدف جديد');
+      this.mission = null;
+      this.world.missionBeacon.visible = false;
+      this.missionCooldown = 2.5;
+    }
+  }
+
+  private raiseWanted(levels: number, reason: string): void {
+    const prev = this.wantedLevel;
+    this.wantedLevel = Math.min(5, this.wantedLevel + levels);
+    this.wantedCooldown = 18;
+    if (this.wantedLevel > prev) {
+      this.showToast(`${reason} (${this.wantedLevel} ★)`);
+    }
+  }
+
+  private damagePlayer(amount: number): void {
+    this.health = Math.max(0, this.health - amount);
+    this.sound.playImpact(0.85);
+    if (this.health <= 0 && !this.wasted) {
+      this.wasted = true;
+      this.wastedTimer = 2.8;
+      this.wantedLevel = 0;
+      this.showToast('تم نقلك إلى المستشفى');
+    }
+  }
+
+  private respawnPlayer(): void {
+    this.wasted = false;
+    this.activeBench = null;
+    this.health = this.maxHealth;
+    if (this.activeVehicle) {
+      this.activeVehicle = null;
+      this.playerHero.group.visible = true;
+    }
+    this.playerX = 0;
+    this.playerZ = 18;
+    this.playerY = 0;
+    this.playerVy = 0;
+    this.cash = Math.max(0, this.cash - 100);
+    this.saveProgress();
+  }
+
+  private resolveCircleCollisions(
+    x: number,
+    z: number,
+    radius: number
+  ): { x: number; z: number; hit: boolean } {
+    let rx = x;
+    let rz = z;
+    let hit = false;
+
+    const bound = this.world.cityBounds - radius;
+    if (rx < -bound) {
+      rx = -bound;
+      hit = true;
+    } else if (rx > bound) {
+      rx = bound;
+      hit = true;
+    }
+    if (rz < -bound) {
+      rz = -bound;
+      hit = true;
+    } else if (rz > bound) {
+      rz = bound;
+      hit = true;
+    }
+
+    for (const b of this.world.buildings) {
+      const closestX = THREE.MathUtils.clamp(rx, b.minX, b.maxX);
+      const closestZ = THREE.MathUtils.clamp(rz, b.minZ, b.maxZ);
+      const dx = rx - closestX;
+      const dz = rz - closestZ;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < radius * radius) {
+        hit = true;
+        const dist = Math.sqrt(distSq);
+        if (dist > 0.0001) {
+          const overlap = radius - dist;
+          rx += (dx / dist) * overlap;
+          rz += (dz / dist) * overlap;
+        } else {
+          // Push out along shortest axis
+          const dLeft = Math.abs(rx - b.minX);
+          const dRight = Math.abs(b.maxX - rx);
+          const dTop = Math.abs(rz - b.minZ);
+          const dBot = Math.abs(b.maxZ - rz);
+          const minD = Math.min(dLeft, dRight, dTop, dBot);
+          if (minD === dLeft) rx = b.minX - radius;
+          else if (minD === dRight) rx = b.maxX + radius;
+          else if (minD === dTop) rz = b.minZ - radius;
+          else rz = b.maxZ + radius;
+        }
+      }
+    }
+
+    return { x: rx, z: rz, hit };
+  }
+
+  private getGroundHeight(x: number, z: number): number {
+    // Check stunt ramps
+    for (const r of this.world.ramps) {
+      const dx = x - r.x;
+      const dz = z - r.z;
+      const cos = Math.cos(-r.rotationY);
+      const sin = Math.sin(-r.rotationY);
+      const localX = dx * cos - dz * sin;
+      const localZ = dx * sin + dz * cos;
+      if (
+        Math.abs(localX) <= r.width * 0.5 &&
+        Math.abs(localZ) <= r.length * 0.5
+      ) {
+        const t = (localZ + r.length * 0.5) / r.length;
+        return Math.max(0, t * r.height);
+      }
+    }
+
+    // Check green plaza raised lawn & cobblestone terrace
+    if (
+      (Math.abs(x - 20) < 12.2 && Math.abs(z - 20) < 12.2) ||
+      (Math.abs(x + 20) < 12.2 && Math.abs(z + 20) < 12.2)
+    ) {
+      return 0.205;
+    }
+
+    // Check sidewalk elevation inside city blocks
+    const inRoadX = this.world.roadCoords.some((rc) => Math.abs(x - rc) < 6.0);
+    const inRoadZ = this.world.roadCoords.some((rc) => Math.abs(z - rc) < 6.0);
+    if (!inRoadX && !inRoadZ && Math.abs(x) < 134 && Math.abs(z) < 134) {
+      return 0.144;
+    }
+
+    return 0;
+  }
+
+  private getRampSlopePitch(x: number, z: number, heading: number): number {
+    for (const r of this.world.ramps) {
+      const dx = x - r.x;
+      const dz = z - r.z;
+      const cos = Math.cos(-r.rotationY);
+      const sin = Math.sin(-r.rotationY);
+      const localX = dx * cos - dz * sin;
+      const localZ = dx * sin + dz * cos;
+      if (
+        Math.abs(localX) <= r.width * 0.5 &&
+        Math.abs(localZ) <= r.length * 0.5
+      ) {
+        const alignment = Math.cos(heading - r.rotationY);
+        return Math.atan2(r.height, r.length) * alignment;
+      }
+    }
+    return 0;
+  }
+
+  private updateCamera(dt: number, isNitro: boolean): void {
+    // Gentle auto-follow behind driving vehicle
+    if (this.activeVehicle && Math.abs(this.activeVehicle.speed) > 2.5) {
+      const desiredYaw = this.activeVehicle.heading + Math.PI;
+      const diff = shortestAngleDiff(this.cameraYaw, desiredYaw);
+      this.cameraYaw += diff * (1 - Math.exp(-2.6 * dt));
+    }
+
+    const modeDist: Record<CameraMode, number> = {
+      chase: this.activeVehicle ? 8.8 : 5.8,
+      far: this.activeVehicle ? 13.5 : 8.5,
+      cinematic: this.activeVehicle ? 11.2 : 7.0,
+    };
+    const dist = modeDist[this.cameraMode];
+    const targetY =
+      this.playerY +
+      (this.activeVehicle ? 1.55 : this.activeBench ? 1.15 : this.crouching ? 1.08 : 1.45);
+    const pitch = this.cameraMode === 'cinematic' ? Math.max(0.2, this.cameraPitch * 0.85) : this.cameraPitch;
+
+    const camOffsetX = Math.sin(this.cameraYaw) * Math.cos(pitch) * dist;
+    const camOffsetY = Math.sin(pitch) * dist + 0.9;
+    const camOffsetZ = Math.cos(this.cameraYaw) * Math.cos(pitch) * dist;
+
+    _camDesired.set(
+      this.playerX + camOffsetX,
+      Math.max(1.2, targetY + camOffsetY),
+      this.playerZ + camOffsetZ
+    );
+
+    const damping = 1 - Math.exp(-10 * dt);
+    this.camera.position.lerp(_camDesired, damping);
+
+    _forwardVec.set(Math.sin(this.playerHeading), 0, Math.cos(this.playerHeading));
+    _camLookTarget.set(
+      this.playerX + _forwardVec.x * (this.activeVehicle ? 1.8 : 0.4),
+      targetY,
+      this.playerZ + _forwardVec.z * (this.activeVehicle ? 1.8 : 0.4)
+    );
+    this.camera.lookAt(_camLookTarget);
+
+    // Dynamic speed FOV widening
+    const speedRatio = this.activeVehicle ? Math.abs(this.activeVehicle.speed) / 40 : 0;
+    const targetFov = 62 + speedRatio * 12 + (isNitro ? 8 : 0);
+    this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 6, dt);
+    if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+      this.camera.fov = this.currentFov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private getEffectivePhase(): 'day' | 'sunset' | 'night' {
+    const sunHeight = Math.sin(this.dayPhase * Math.PI * 2);
+    if (sunHeight > 0.24) return 'day';
+    if (sunHeight > -0.18) return 'sunset';
+    return 'night';
+  }
+
+  private getEffectiveWeather(): 'clear' | 'fog' | 'rain' | 'storm' {
+    if (this.weatherPreset !== 'auto') return this.weatherPreset;
+    const cycle = this.weatherTimer % 140;
+    if (cycle < 52) return 'clear';
+    if (cycle < 80) return 'fog';
+    if (cycle < 116) return 'rain';
+    return 'storm';
+  }
+
+  private updateAtmosphereAndWeather(dt: number, advanceGameplayTimers: boolean): void {
+    // 1. Day/Sunset/Night time progression
+    if (this.timePreset === 'auto') {
+      if (advanceGameplayTimers) {
+        this.dayPhase = (this.dayPhase + dt / 120) % 1;
+      }
+    } else {
+      const targetPhase =
+        this.timePreset === 'day' ? 0.25 : this.timePreset === 'sunset' ? 0.51 : 0.78;
+      let diff = targetPhase - this.dayPhase;
+      if (diff > 0.5) diff -= 1;
+      if (diff < -0.5) diff += 1;
+      this.dayPhase = (this.dayPhase + diff * (1 - Math.exp(-3.5 * dt)) + 1) % 1;
+    }
+
+    if (this.weatherPreset === 'auto' && advanceGameplayTimers) {
+      this.weatherTimer += dt;
+    }
+
+    const effWeather = this.getEffectiveWeather();
+    const targetRain = effWeather === 'storm' ? 1.0 : effWeather === 'rain' ? 0.65 : 0.0;
+    const targetFog =
+      effWeather === 'fog'
+        ? 0.0175
+        : effWeather === 'storm'
+        ? 0.012
+        : effWeather === 'rain'
+        ? 0.0082
+        : 0.003;
+
+    this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 1.8, dt);
+    this.fogDensity = THREE.MathUtils.damp(this.fogDensity, targetFog, 1.6, dt);
+
+    // Lightning in thunderstorm
+    if (effWeather === 'storm' && advanceGameplayTimers) {
+      this.lightningCooldown -= dt;
+      if (this.lightningCooldown <= 0) {
+        this.lightningCooldown = 6.5 + Math.random() * 7.5;
+        this.lightningFlash = 1.0;
+        this.sound.playThunder();
+      }
+    }
+    if (this.lightningFlash > 0) {
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 4.2);
+    }
+
+    // 2. Sun, Moon, Stars & Lighting interpolation
+    const angle = this.dayPhase * Math.PI * 2;
+    const sunSin = Math.sin(angle); // +1 noon, 0 sunset/sunrise, -1 midnight
+    const sunCos = Math.cos(angle);
+    const orbitR = 390;
+
+    this.sunDisc.position.set(
+      this.playerX + sunCos * orbitR,
+      sunSin * orbitR,
+      this.playerZ + 120
+    );
+    this.sunDisc.visible = sunSin > -0.08;
+
+    this.moonDisc.position.set(
+      this.playerX - sunCos * orbitR,
+      -sunSin * orbitR,
+      this.playerZ - 120
+    );
+    this.moonDisc.visible = -sunSin > -0.08;
+
+    const sunShadowAlt = Math.max(12, Math.abs(sunSin) * 72 + 16);
+    this.sunLight.position.set(
+      this.playerX + sunCos * 55,
+      sunShadowAlt,
+      this.playerZ + 35
+    );
+    this.sunLight.target.position.set(this.playerX, 0, this.playerZ);
+
+    const dayMix = THREE.MathUtils.smoothstep(sunSin, -0.15, 0.35);
+    const sunsetBell = Math.exp(-Math.pow(sunSin / 0.24, 2));
+    const nightMix = THREE.MathUtils.smoothstep(-sunSin, -0.1, 0.35);
+    const stormDim = 1 - this.rainIntensity * 0.42;
+
+    this.starField.position.set(this.playerX, 0, this.playerZ);
+    this.starMat.opacity = Math.max(0, nightMix * (1 - this.rainIntensity * 0.85) * 0.9);
+    this.starField.visible = this.starMat.opacity > 0.02;
+
+    // Sky / Fog colors
+    const daySkyR = 0.53, daySkyG = 0.8, daySkyB = 0.97;
+    const sunsetSkyR = 0.88, sunsetSkyG = 0.46, sunsetSkyB = 0.36;
+    const nightSkyR = 0.05, nightSkyG = 0.08, nightSkyB = 0.16;
+
+    let skyR = THREE.MathUtils.lerp(nightSkyR, daySkyR, dayMix);
+    let skyG = THREE.MathUtils.lerp(nightSkyG, daySkyG, dayMix);
+    let skyB = THREE.MathUtils.lerp(nightSkyB, daySkyB, dayMix);
+
+    skyR = THREE.MathUtils.lerp(skyR, sunsetSkyR, sunsetBell * 0.72);
+    skyG = THREE.MathUtils.lerp(skyG, sunsetSkyG, sunsetBell * 0.65);
+    skyB = THREE.MathUtils.lerp(skyB, sunsetSkyB, sunsetBell * 0.55);
+
+    // Overcast rain/fog desaturation + lightning flash boost
+    const greyBias = this.rainIntensity * 0.45 + (effWeather === 'fog' ? 0.28 : 0);
+    const overcastLum = THREE.MathUtils.lerp(0.18, 0.58, dayMix);
+    skyR = THREE.MathUtils.lerp(skyR, overcastLum, greyBias) + this.lightningFlash * 0.45;
+    skyG = THREE.MathUtils.lerp(skyG, overcastLum * 1.03, greyBias) + this.lightningFlash * 0.48;
+    skyB = THREE.MathUtils.lerp(skyB, overcastLum * 1.08, greyBias) + this.lightningFlash * 0.55;
+
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.setRGB(skyR, skyG, skyB);
+    }
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.setRGB(
+        THREE.MathUtils.clamp(skyR * 1.06, 0, 1),
+        THREE.MathUtils.clamp(skyG * 1.06, 0, 1),
+        THREE.MathUtils.clamp(skyB * 1.06, 0, 1)
+      );
+      this.scene.fog.density = this.fogDensity;
+    }
+
+    // Multiplicative tint on sky dome texture
+    this.world.skyDomeMat.color.setRGB(
+      THREE.MathUtils.clamp(0.18 + dayMix * 0.85 + sunsetBell * 0.25 + this.lightningFlash * 0.6 - this.rainIntensity * 0.25, 0.12, 1.4),
+      THREE.MathUtils.clamp(0.2 + dayMix * 0.82 - sunsetBell * 0.12 + this.lightningFlash * 0.65 - this.rainIntensity * 0.22, 0.12, 1.4),
+      THREE.MathUtils.clamp(0.32 + dayMix * 0.7 - sunsetBell * 0.25 + this.lightningFlash * 0.75 - this.rainIntensity * 0.14, 0.15, 1.4)
+    );
+
+    // Key & Hemisphere light colors/intensities
+    this.sunLight.color.setRGB(
+      THREE.MathUtils.lerp(0.55, 1.0, dayMix) + sunsetBell * 0.15,
+      THREE.MathUtils.lerp(0.65, 0.94, dayMix) - sunsetBell * 0.24,
+      THREE.MathUtils.lerp(0.95, 0.84, dayMix) - sunsetBell * 0.42
+    );
+    this.sunLight.intensity =
+      (0.38 + dayMix * 1.65) * stormDim + this.lightningFlash * 2.2;
+
+    this.hemiLight.color.setRGB(
+      THREE.MathUtils.lerp(0.16, 0.78, dayMix) + sunsetBell * 0.18,
+      THREE.MathUtils.lerp(0.22, 0.92, dayMix) - sunsetBell * 0.08,
+      THREE.MathUtils.lerp(0.38, 1.0, dayMix) - sunsetBell * 0.18
+    );
+    this.hemiLight.intensity = (0.38 + dayMix * 0.45) * stormDim + this.lightningFlash * 1.1;
+    this.rimLight.intensity = 0.25 + dayMix * 0.25;
+    this.renderer.toneMappingExposure = 0.86 + dayMix * 0.24 + this.lightningFlash * 0.25;
+
+    // 3. Night Emissive City Lights, Plaza Globe Lamps & Vehicle Headlights
+    const lampFactor = Math.max(nightMix, this.rainIntensity * 0.55);
+    this.world.bulbMat.emissiveIntensity = 0.35 + lampFactor * 2.1;
+    this.world.shopWindowMat.emissiveIntensity = 0.18 + lampFactor * 1.15;
+    for (const gm of this.world.nightGlowMaterials) {
+      gm.emissiveIntensity = 0.35 + lampFactor * 2.1;
+    }
+    for (const sm of this.world.signMaterials) {
+      sm.emissiveIntensity = 0.2 + lampFactor * 1.0;
+    }
+
+    // Wet road & sidewalk sheen
+    this.world.asphaltMat.roughness = THREE.MathUtils.lerp(0.84, 0.22, this.rainIntensity);
+    this.world.sidewalkMat.roughness = THREE.MathUtils.lerp(0.86, 0.36, this.rainIntensity);
+
+    // Position 3 streetlamp point lights at closest avenue corners near player
+    const baseRoadX = Math.round(this.playerX / 40) * 40;
+    const baseRoadZ = Math.round(this.playerZ / 40) * 40;
+    const lampOffsets: Array<[number, number]> = [
+      [7, 7],
+      [-7, -7],
+      [7, -7],
+    ];
+    for (let i = 0; i < this.streetLampLights.length; i++) {
+      const [ox, oz] = lampOffsets[i];
+      this.streetLampLights[i].position.set(baseRoadX + ox, 5.4, baseRoadZ + oz);
+      this.streetLampLights[i].intensity = lampFactor * 2.6;
+    }
+
+    // Vehicle Headlights
+    for (const v of this.vehicles) {
+      for (const hl of v.rig.headlights) {
+        const mat = hl.material as THREE.MeshStandardMaterial;
+        if (mat && typeof mat.emissiveIntensity === 'number') {
+          mat.emissiveIntensity = 0.35 + lampFactor * 2.4;
+        }
+      }
+    }
+    if (this.activeVehicle && lampFactor > 0.15) {
+      const av = this.activeVehicle;
+      const fx = Math.sin(av.heading);
+      const fz = Math.cos(av.heading);
+      this.vehicleHeadlight.position.set(av.x + fx * 1.8, av.y + 0.85, av.z + fz * 1.8);
+      this.vehicleHeadlight.target.position.set(av.x + fx * 18, av.y + 0.1, av.z + fz * 18);
+      this.vehicleHeadlight.intensity = lampFactor * 4.5;
+    } else {
+      this.vehicleHeadlight.intensity = 0;
+    }
+
+    // 4. Rain Streaks & Ground Splashes around Player
+    const showRain = this.rainIntensity > 0.03;
+    this.rainLines.visible = showRain;
+    this.splashPoints.visible = showRain;
+    if (showRain) {
+      this.rainMat.opacity = 0.12 + this.rainIntensity * 0.42;
+      this.splashMat.opacity = 0.15 + this.rainIntensity * 0.4;
+      const activeCount = Math.floor(this.rainDropsCount * Math.min(1, this.rainIntensity));
+      const rainLen = 0.65 + this.rainIntensity * 0.55;
+      const windX = -2.8 * this.rainIntensity;
+      const fallSpeed = 22 + this.rainIntensity * 9;
+
+      for (let i = 0; i < this.rainDropsCount; i++) {
+        if (i >= activeCount) {
+          this.rainPositions[i * 6 + 1] = -500;
+          this.rainPositions[i * 6 + 4] = -500;
+          continue;
+        }
+        let ox = this.rainOffsets[i * 3] + windX * dt;
+        let oy = this.rainOffsets[i * 3 + 1] - fallSpeed * dt;
+        let oz = this.rainOffsets[i * 3 + 2];
+        if (oy < 0) {
+          oy += 22;
+          ox = (Math.random() - 0.5) * 38;
+          oz = (Math.random() - 0.5) * 38;
+        }
+        this.rainOffsets[i * 3] = ox;
+        this.rainOffsets[i * 3 + 1] = oy;
+        this.rainOffsets[i * 3 + 2] = oz;
+
+        const wx = this.playerX + ox;
+        const wy = Math.max(0.05, this.playerY + oy - 1);
+        const wz = this.playerZ + oz;
+
+        this.rainPositions[i * 6] = wx;
+        this.rainPositions[i * 6 + 1] = wy;
+        this.rainPositions[i * 6 + 2] = wz;
+        this.rainPositions[i * 6 + 3] = wx - windX * 0.04;
+        this.rainPositions[i * 6 + 4] = wy + rainLen;
+        this.rainPositions[i * 6 + 5] = wz;
+      }
+      (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+      // Ground splashes
+      const sCount = this.splashLife.length;
+      for (let i = 0; i < sCount; i++) {
+        this.splashLife[i] -= dt * 3.4;
+        if (this.splashLife[i] <= 0) {
+          this.splashLife[i] = 0.6 + Math.random() * 0.4;
+          const sx = this.playerX + (Math.random() - 0.5) * 30;
+          const sz = this.playerZ + (Math.random() - 0.5) * 30;
+          const sy = this.getGroundHeight(sx, sz) + 0.04;
+          this.splashPositions[i * 3] = sx;
+          this.splashPositions[i * 3 + 1] = sy;
+          this.splashPositions[i * 3 + 2] = sz;
+        } else {
+          this.splashPositions[i * 3 + 1] += dt * 0.7;
+        }
+      }
+      (this.splashPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    // 5. Plaza Fountain Water Spray Particles
+    if (this.fountainPoints && this.fountainPositions && this.fountainVelocities && this.world.fountainCenters.length > 0) {
+      const fCount = this.fountainPositions.length / 3;
+      const centers = this.world.fountainCenters;
+      for (let i = 0; i < fCount; i++) {
+        const idx = i * 3;
+        this.fountainVelocities[idx + 1] -= 9.5 * dt;
+        this.fountainPositions[idx] += this.fountainVelocities[idx] * dt;
+        this.fountainPositions[idx + 1] += this.fountainVelocities[idx + 1] * dt;
+        this.fountainPositions[idx + 2] += this.fountainVelocities[idx + 2] * dt;
+
+        if (this.fountainPositions[idx + 1] < 0.72) {
+          const fc = centers[i % centers.length];
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 0.5 + Math.random() * 0.95;
+          this.fountainPositions[idx] = fc.x + Math.cos(ang) * 0.2;
+          this.fountainPositions[idx + 1] = 1.65;
+          this.fountainPositions[idx + 2] = fc.z + Math.sin(ang) * 0.2;
+          this.fountainVelocities[idx] = Math.cos(ang) * spd;
+          this.fountainVelocities[idx + 1] = 2.6 + Math.random() * 1.9;
+          this.fountainVelocities[idx + 2] = Math.sin(ang) * spd;
+        }
+      }
+      (this.fountainPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+  }
+
+  private emitHud(): void {
+    const nearby = this.activeVehicle ? null : this.findNearestVehicle(4.4);
+    const nearbyBench = this.activeVehicle || this.activeBench ? null : this.findNearestBench(2.4);
+    const nearbyPed =
+      this.activeVehicle || this.activeChatPed
+        ? null
+        : this.findNearestTalkableNpc(4.5);
+    const minimapEntities: MinimapEntity[] = [];
+
+    for (const v of this.vehicles) {
+      if (v === this.activeVehicle) continue;
+      minimapEntities.push({
+        x: v.x,
+        z: v.z,
+        type: v.isPolice ? 'police' : 'car',
+        heading: v.heading,
+      });
+    }
+    for (const c of this.collectibles) {
+      if (c.cooldown <= 0 && c.type === 'cash') {
+        minimapEntities.push({ x: c.x, z: c.z, type: 'cash' });
+      }
+    }
+    for (const r of this.world.ramps) {
+      minimapEntities.push({ x: r.x, z: r.z, type: 'ramp' });
+    }
+    if (this.mission) {
+      minimapEntities.push({
+        x: this.mission.targetX,
+        z: this.mission.targetZ,
+        type: 'mission',
+      });
+    }
+
+    const speedKmh = this.activeVehicle
+      ? Math.round(Math.abs(this.activeVehicle.speed) * 3.8)
+      : 0;
+
+    this.onHudUpdate({
+      started: this.started,
+      paused: this.paused,
+      inVehicle: Boolean(this.activeVehicle),
+      canEnterVehicle: Boolean(nearby),
+      nearbyVehicleLabel: nearby ? VEHICLE_LABELS[nearby.kind] : '',
+      currentVehicleLabel: this.activeVehicle ? VEHICLE_LABELS[this.activeVehicle.kind] : '',
+      canSitBench: Boolean(nearbyBench),
+      isSitting: Boolean(this.activeBench),
+      nearbyNpc: this.toNpcChatTarget(nearbyPed),
+      activeNpcChat: this.toNpcChatTarget(this.activeChatPed),
+      health: Math.round(this.health),
+      maxHealth: this.maxHealth,
+      cash: this.cash,
+      wantedLevel: this.wantedLevel,
+      speedKmh,
+      nitro: Math.round(this.nitro),
+      stuntsCompleted: this.stuntsCompleted,
+      missionsCompleted: this.missionsCompleted,
+      districtName: this.world.getDistrictName(this.playerX, this.playerZ),
+      toastMessage: this.toastMessage,
+      playerX: this.playerX,
+      playerZ: this.playerZ,
+      playerHeading: this.playerHeading,
+      cameraYaw: this.cameraYaw,
+      minimapEntities,
+      mission: this.mission ? { ...this.mission } : null,
+      wasted: this.wasted,
+      muted: this.sound.isMuted(),
+      cameraMode: this.cameraMode,
+      timePreset: this.timePreset,
+      weatherPreset: this.weatherPreset,
+      effectivePhase: this.getEffectivePhase(),
+      effectiveWeather: this.getEffectiveWeather(),
+      showRig: this.showRig,
+      crouching: this.crouching,
+      titleZoomFace: this.titleZoomFace,
+      previewAnim:
+        this.previewAnim === 'idle' ||
+        this.previewAnim === 'walk' ||
+        this.previewAnim === 'run' ||
+        this.previewAnim === 'jump' ||
+        this.previewAnim === 'crouch' ||
+        this.previewAnim === 'combat'
+          ? this.previewAnim
+          : 'idle',
+    });
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    this.playerHero.dispose();
+    this.playerDriverNpc?.dispose();
+    this.peds.forEach((p) => p.externalNpc?.dispose());
+    this.vehicles.forEach((v) => v.driverNpc?.dispose());
+    this.vehicleDisposables.forEach((d) => d.dispose());
+    clearExternalVehicleCache();
+    this.world.dispose();
+    this.sound.dispose();
+
+    this.scene.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const m = obj as THREE.Mesh;
+        m.geometry?.dispose();
+        if (Array.isArray(m.material)) {
+          m.material.forEach((mat) => mat.dispose());
+        } else {
+          m.material?.dispose();
+        }
+      }
+    });
+
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
