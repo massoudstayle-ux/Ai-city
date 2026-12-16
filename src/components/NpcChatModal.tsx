@@ -29,16 +29,31 @@ interface NpcChatModalProps {
   onClose: () => void;
 }
 
-const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
+const BUILD_API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
   .trim()
   .replace(/\/+$/, '');
+
+const SERVER_URL_STORAGE_KEY = 'midan_server_url_v1';
+
+function readStoredServerUrl(): string {
+  try {
+    return (localStorage.getItem(SERVER_URL_STORAGE_KEY) || '')
+      .trim()
+      .replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
 
 function isRunningInNativeApk(): boolean {
   if (typeof window === 'undefined') return false;
   const w = window as Window & {
     Capacitor?: { isNativePlatform?: () => boolean };
   };
-  return Boolean(w.Capacitor?.isNativePlatform?.());
+  return (
+    Boolean(w.Capacitor?.isNativePlatform?.()) ||
+    window.location.protocol === 'capacitor:'
+  );
 }
 
 interface VoiceApiPayload {
@@ -46,6 +61,8 @@ interface VoiceApiPayload {
   audioBase64?: string;
   mimeType?: string;
   error?: string;
+  ok?: boolean;
+  geminiConfigured?: boolean;
 }
 
 function tryParseJson(raw: string): VoiceApiPayload | null {
@@ -84,6 +101,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [serverBaseUrl, setServerBaseUrl] = useState<string>(
+    () => BUILD_API_BASE || readStoredServerUrl()
+  );
+  const [showServerSetup, setShowServerSetup] = useState(false);
+  const [serverInput, setServerInput] = useState<string>(
+    () => BUILD_API_BASE || readStoredServerUrl()
+  );
+  const [testingServer, setTestingServer] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -158,6 +183,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       inputRef.current?.focus();
     }, 60);
 
+    if (isRunningInNativeApk() && !serverBaseUrl) {
+      setLoadingGreeting(false);
+      setErrorMsg(
+        'لتشغيل صوت الذكاء الاصطناعي داخل APK، أدخل رابط الخادم المنشور (Deploy) أو اضبط API_BASE_URL عند البناء.'
+      );
+      return () => window.clearTimeout(focusTimer);
+    }
+
     if (muted) {
       setLoadingGreeting(false);
       return () => window.clearTimeout(focusTimer);
@@ -172,10 +205,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     setLoadingGreeting(true);
     void (async () => {
       try {
-        if (isRunningInNativeApk() && !API_BASE) {
-          return;
-        }
-        const res = await fetch(`${API_BASE}/api/npc-tts`, {
+        const res = await fetch(`${serverBaseUrl}/api/npc-tts`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -209,7 +239,16 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     return () => {
       window.clearTimeout(focusTimer);
     };
-  }, [npc.id, npc.greeting, npc.voice, npc.voiceStyle, muted, playAudioUrl, stopAudio]);
+  }, [
+    npc.id,
+    npc.greeting,
+    npc.voice,
+    npc.voiceStyle,
+    muted,
+    serverBaseUrl,
+    playAudioUrl,
+    stopAudio,
+  ]);
 
   const sendMessage = async (rawText: string) => {
     const trimmed = rawText.trim();
@@ -237,14 +276,15 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     setSending(true);
 
     try {
-      if (isRunningInNativeApk() && !API_BASE) {
+      if (isRunningInNativeApk() && !serverBaseUrl) {
+        setShowServerSetup(true);
         setErrorMsg(
-          'تطبيق APK يعمل محلياً على الهاتف؛ لعمل صوت AI أضف رابط الخادم المنشور في متغير API_BASE_URL قبل بناء APK.'
+          'التطبيق على الهاتف يحتاج رابط الخادم المنشور (Deploy). أضف الرابط في الأسفل أو في متغير API_BASE_URL.'
         );
         return;
       }
 
-      const res = await fetch(`${API_BASE}/api/npc-voice-reply`, {
+      const res = await fetch(`${serverBaseUrl}/api/npc-voice-reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -322,6 +362,53 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void sendMessage(inputValue);
+  };
+
+  const handleSaveServerUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = serverInput.trim().replace(/\/+$/, '');
+    if (!cleaned || !/^https?:\/\//i.test(cleaned)) {
+      setErrorMsg('أدخل رابطاً صحيحاً يبدأ بـ https://');
+      return;
+    }
+
+    setTestingServer(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${cleaned}/api/health`);
+      const rawText = await res.text();
+      const data = tryParseJson(rawText);
+
+      if (!mountedRef.current) return;
+
+      if (!res.ok || !data?.ok) {
+        setErrorMsg(
+          'هذا الرابط لا يستجيب أو محمي بتسجيل الدخول. انشر التطبيق بشكل عام (Deploy) ثم استخدم رابطه.'
+        );
+        return;
+      }
+
+      if (data.geminiConfigured === false) {
+        setErrorMsg('الخادم متصل لكن GEMINI_API_KEY غير مضاف في Secrets.');
+        return;
+      }
+
+      try {
+        localStorage.setItem(SERVER_URL_STORAGE_KEY, cleaned);
+      } catch {
+        // Ignore storage errors
+      }
+      setServerBaseUrl(cleaned);
+      setShowServerSetup(false);
+    } catch {
+      if (mountedRef.current) {
+        setErrorMsg('تعذر الوصول إلى الرابط. تأكد من الإنترنت ومن أن الخادم منشور للعامة.');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTestingServer(false);
+      }
+    }
   };
 
   return (
@@ -429,9 +516,49 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
 
         {/* Inline Error Toast (Only on Failure) */}
         {errorMsg && (
-          <div className="flex items-center gap-1.5 border-b border-rose-400/25 bg-rose-950/75 px-3 py-1.5 text-[11px] text-rose-200">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-            <span className="truncate">{errorMsg}</span>
+          <div
+            dir="rtl"
+            className="flex flex-col gap-1.5 border-b border-rose-400/25 bg-rose-950/80 px-3 py-2 text-right text-[11px] leading-relaxed text-rose-100"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-1.5">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{errorMsg}</span>
+              </div>
+              {isRunningInNativeApk() && (
+                <button
+                  type="button"
+                  onClick={() => setShowServerSetup((prev) => !prev)}
+                  className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30"
+                >
+                  {showServerSetup ? 'إخفاء' : 'ربط الخادم'}
+                </button>
+              )}
+            </div>
+
+            {showServerSetup && (
+              <form
+                dir="ltr"
+                onSubmit={(e) => void handleSaveServerUrl(e)}
+                className="flex items-center gap-1.5 pt-0.5"
+              >
+                <input
+                  type="url"
+                  value={serverInput}
+                  disabled={testingServer}
+                  onChange={(e) => setServerInput(e.target.value)}
+                  placeholder="https://your-deployed-app.run.app"
+                  className="h-7 flex-1 rounded-lg border border-white/20 bg-slate-950/90 px-2 text-[11px] text-white placeholder:text-slate-400 focus:border-amber-400 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={testingServer || !serverInput.trim()}
+                  className="flex h-7 shrink-0 items-center justify-center rounded-lg bg-amber-500 px-2.5 text-[11px] font-bold text-slate-950 disabled:opacity-50"
+                >
+                  {testingServer ? '...' : 'ربط'}
+                </button>
+              </form>
+            )}
           </div>
         )}
 
