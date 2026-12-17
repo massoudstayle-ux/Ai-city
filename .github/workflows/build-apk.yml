@@ -63,12 +63,12 @@ jobs:
           if (!manifest.includes('android.permission.RECORD_AUDIO')) {
             manifest = manifest.replace(
               /<application\b/,
-              '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application'
+              '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n    <application'
             );
           }
           fs.writeFileSync(manifestPath, manifest);
 
-          // 2. Also lock orientation, immersive fullscreen & mic permission check in MainActivity.java
+          // 2. Also lock orientation, immersive fullscreen, mic permission & native Android TTS bridge in MainActivity.java
           function findMainActivity(dir) {
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
               const full = path.join(dir, entry.name);
@@ -93,20 +93,64 @@ jobs:
           import android.content.pm.ActivityInfo;
           import android.content.pm.PackageManager;
           import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.webkit.JavascriptInterface;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.util.Locale;
 
           public class MainActivity extends BridgeActivity {
+              private TextToSpeech nativeTts;
+              private volatile boolean ttsReady = false;
+
+              private class AndroidSpeechBridge {
+                  @JavascriptInterface
+                  public void speak(final String text) {
+                      if (text == null || text.trim().isEmpty()) return;
+                      runOnUiThread(() -> {
+                          if (nativeTts != null && ttsReady) {
+                              nativeTts.speak(
+                                  text,
+                                  TextToSpeech.QUEUE_FLUSH,
+                                  null,
+                                  "midan_npc_" + System.currentTimeMillis()
+                              );
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void stop() {
+                      runOnUiThread(() -> {
+                          if (nativeTts != null) {
+                              nativeTts.stop();
+                          }
+                      });
+                  }
+              }
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                   if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+                  }
+                  nativeTts = new TextToSpeech(getApplicationContext(), status -> {
+                      if (status == TextToSpeech.SUCCESS && nativeTts != null) {
+                          int res = nativeTts.setLanguage(Locale.US);
+                          ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED);
+                          if (!ttsReady) {
+                              ttsReady = true;
+                          }
+                      }
+                  });
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().addJavascriptInterface(new AndroidSpeechBridge(), "AndroidSpeechBridge");
                   }
                   WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
                   WindowInsetsControllerCompat controller =
@@ -117,6 +161,16 @@ jobs:
                           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                       );
                   }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (nativeTts != null) {
+                      nativeTts.stop();
+                      nativeTts.shutdown();
+                      nativeTts = null;
+                  }
+                  super.onDestroy();
               }
 
               @Override

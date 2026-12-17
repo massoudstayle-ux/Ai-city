@@ -195,11 +195,31 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   const latestPlayerMessage =
     [...messages].reverse().find((m) => m.sender === 'player')?.text || '';
 
+  const nativeSpeechTimerRef = useRef<number | null>(null);
+
+  const getAndroidSpeechBridge = () => {
+    if (typeof window === 'undefined') return undefined;
+    return (
+      window as Window & {
+        AndroidSpeechBridge?: { speak?: (text: string) => void; stop?: () => void };
+      }
+    ).AndroidSpeechBridge;
+  };
+
   const stopAudio = useCallback(() => {
+    if (nativeSpeechTimerRef.current !== null) {
+      window.clearTimeout(nativeSpeechTimerRef.current);
+      nativeSpeechTimerRef.current = null;
+    }
     if (activeAudioRef.current) {
       activeAudioRef.current.pause();
       activeAudioRef.current.src = '';
       activeAudioRef.current = null;
+    }
+    try {
+      getAndroidSpeechBridge()?.stop?.();
+    } catch {
+      // Ignore Android bridge errors
     }
     try {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -215,6 +235,34 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
 
   const speakWithDeviceTts = useCallback(
     (text: string): boolean => {
+      const cleanText = text.trim();
+      if (!cleanText) return false;
+
+      const bridge = getAndroidSpeechBridge();
+      if (bridge?.speak) {
+        try {
+          if (nativeSpeechTimerRef.current !== null) {
+            window.clearTimeout(nativeSpeechTimerRef.current);
+          }
+          if (mountedRef.current) {
+            setIsSpeaking(true);
+          }
+          bridge.speak(cleanText);
+          const approxMs = Math.min(9000, Math.max(2200, cleanText.length * 68));
+          nativeSpeechTimerRef.current = window.setTimeout(() => {
+            nativeSpeechTimerRef.current = null;
+            if (mountedRef.current) {
+              setIsSpeaking(false);
+            }
+          }, approxMs);
+          return true;
+        } catch {
+          if (mountedRef.current) {
+            setIsSpeaking(false);
+          }
+        }
+      }
+
       try {
         if (
           typeof window === 'undefined' ||
@@ -224,7 +272,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
           return false;
         }
         window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
+        const utterance = new SpeechSynthesisUtterance(cleanText);
         utterance.lang = 'en-US';
         utterance.rate = 1;
         utterance.pitch = 1;
@@ -251,27 +299,33 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   );
 
   const playAudioUrl = useCallback(
-    (url: string) => {
+    (url: string, fallbackText?: string) => {
       stopAudio();
       if (!mountedRef.current) return;
       const audio = new Audio(url);
       activeAudioRef.current = audio;
       setIsSpeaking(true);
 
-      const finish = () => {
+      let handled = false;
+      const finish = (failed = false) => {
+        if (handled) return;
+        handled = true;
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
+        }
+        if (failed && fallbackText && mountedRef.current && speakWithDeviceTts(fallbackText)) {
+          return;
         }
         if (mountedRef.current) {
           setIsSpeaking(false);
         }
       };
 
-      audio.addEventListener('ended', finish, { once: true });
-      audio.addEventListener('error', finish, { once: true });
-      void audio.play().catch(finish);
+      audio.addEventListener('ended', () => finish(false), { once: true });
+      audio.addEventListener('error', () => finish(true), { once: true });
+      void audio.play().catch(() => finish(true));
     },
-    [stopAudio]
+    [speakWithDeviceTts, stopAudio]
   );
 
   const cleanupRecorder = useCallback(() => {
@@ -303,6 +357,10 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      if (nativeSpeechTimerRef.current !== null) {
+        window.clearTimeout(nativeSpeechTimerRef.current);
+        nativeSpeechTimerRef.current = null;
+      }
       if (fleeCloseTimerRef.current !== null) {
         window.clearTimeout(fleeCloseTimerRef.current);
         fleeCloseTimerRef.current = null;
@@ -319,6 +377,11 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         activeAudioRef.current.pause();
         activeAudioRef.current.src = '';
         activeAudioRef.current = null;
+      }
+      try {
+        getAndroidSpeechBridge()?.stop?.();
+      } catch {
+        // Ignore Android bridge cleanup errors
       }
       try {
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -499,7 +562,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         ownedUrlsRef.current.add(blobUrl);
         setLastAudioUrl(blobUrl);
         if (!muted) {
-          playAudioUrl(blobUrl);
+          playAudioUrl(blobUrl, data.replyText);
         }
       } else {
         setLastAudioUrl(null);
@@ -594,6 +657,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       return;
     }
 
+    inputRef.current?.blur();
     setErrorMsg(null);
     stopAudio();
 
@@ -652,26 +716,43 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
 
           setTranscribing(true);
           void (async () => {
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(() => controller.abort(), 16000);
             try {
               const audioBase64 = await blobToBase64(audioBlob);
               const res = await fetch(`${serverBaseUrl}/api/npc-transcribe`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
                 body: JSON.stringify({ audioBase64, mimeType: finalMime }),
               });
               const raw = await res.text();
               const data = tryParseJson(raw);
               if (!mountedRef.current) return;
-              if (!res.ok || !data?.transcript) {
-                setErrorMsg(data?.error || 'لم يتم التعرف على الصوت، حاول مجدداً.');
+              if (!data) {
+                setErrorMsg(
+                  raw.trimStart().startsWith('<')
+                    ? 'الخادم المنشور يحتاج تحديث (Publish) لتفعيل الميكروفون.'
+                    : 'تعذر قراءة رد الصوت من الخادم.'
+                );
+                return;
+              }
+              if (!res.ok || !data.transcript) {
+                setErrorMsg(data.error || 'لم يتم التعرف على الصوت، حاول مجدداً.');
                 return;
               }
               await sendMessage(data.transcript);
-            } catch {
+            } catch (err) {
               if (mountedRef.current) {
-                setErrorMsg('تعذر إرسال الصوت إلى الخادم.');
+                const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+                setErrorMsg(
+                  isTimeout
+                    ? 'انتهى وقت معالجة الصوت. حاول بجملة أقصر.'
+                    : 'تعذر إرسال الصوت إلى الخادم. تأكد من الإنترنت أو تحديث Publish.'
+                );
               }
             } finally {
+              window.clearTimeout(timeoutId);
               if (mountedRef.current) {
                 setTranscribing(false);
               }
@@ -844,7 +925,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                   if (isSpeaking) {
                     stopAudio();
                   } else if (lastAudioUrl) {
-                    playAudioUrl(lastAudioUrl);
+                    playAudioUrl(lastAudioUrl, latestNpcMessage);
                   } else if (latestNpcMessage) {
                     speakWithDeviceTts(latestNpcMessage);
                   }

@@ -278,7 +278,8 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
   };
 }
 
-let ttsCooldownUntil = 0;
+let flashTtsCooldownUntil = 0;
+let liteTtsCooldownUntil = 0;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -296,28 +297,34 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-async function synthesizeEnglishSpeech(
+async function runSingleTtsModel(
   audioAi: GoogleGenAI,
+  model: 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts',
   text: string,
   voice: string,
   voiceStyle: string,
-  timeoutMs = 4500
+  timeoutMs: number
 ): Promise<string> {
+  const inputPayload =
+    model === 'gemini-3.8-flash-tts'
+      ? text
+      : [
+          {
+            type: 'text' as const,
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata' as const,
+                style: voiceStyle,
+              },
+            ],
+          },
+        ];
+
   const interaction = await withTimeout(
     audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: voiceStyle,
-            },
-          ],
-        },
-      ],
+      model,
+      input: inputPayload,
       response_format: { type: 'audio' },
       generation_config: {
         speech_config: [
@@ -337,6 +344,48 @@ async function synthesizeEnglishSpeech(
     throw new Error('EMPTY_AUDIO');
   }
   return audio.data;
+}
+
+async function synthesizeEnglishSpeech(
+  audioAi: GoogleGenAI,
+  text: string,
+  voice: string,
+  voiceStyle: string,
+  timeoutMs = 7000
+): Promise<string> {
+  const now = Date.now();
+  if (now >= flashTtsCooldownUntil) {
+    try {
+      return await runSingleTtsModel(
+        audioAi,
+        'gemini-3.8-flash-tts',
+        text,
+        voice,
+        voiceStyle,
+        timeoutMs
+      );
+    } catch {
+      flashTtsCooldownUntil = Date.now() + 60_000;
+    }
+  }
+
+  if (Date.now() >= liteTtsCooldownUntil) {
+    try {
+      return await runSingleTtsModel(
+        audioAi,
+        'gemini-3.8-flash-lite-tts',
+        text,
+        voice,
+        voiceStyle,
+        Math.min(timeoutMs, 4500)
+      );
+    } catch (err) {
+      liteTtsCooldownUntil = Date.now() + 120_000;
+      throw err;
+    }
+  }
+
+  throw new Error('TTS_COOLDOWN');
 }
 
 async function startServer(): Promise<void> {
@@ -365,7 +414,8 @@ async function startServer(): Promise<void> {
   app.post('/api/npc-transcribe', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as NpcTranscribeRequestBody;
     const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-    const rawMime = clampText(body.mimeType, 64).split(';')[0] || 'audio/webm';
+    let rawMime = clampText(body.mimeType, 64).split(';')[0].toLowerCase() || 'audio/webm';
+    if (rawMime === 'audio/x-m4a' || rawMime === 'audio/m4a') rawMime = 'audio/mp4';
     const mimeType = /^audio\/[a-z0-9.+-]+$/i.test(rawMime) ? rawMime : 'audio/webm';
 
     if (!audioBase64 || audioBase64.length > 1_800_000) {
@@ -386,27 +436,58 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const interaction = await withTimeout(
-        clients.audioAi.interactions.create({
-          model: 'gemini-3.5-transcribe',
-          input: [
-            {
-              type: 'audio',
-              data: audioBase64,
-              mime_type: mimeType,
-            },
-            {
-              type: 'text',
-              text: 'Transcribe the spoken words accurately in their original language (Arabic or English). Return only the transcript text.',
-            },
-          ],
-          store: false,
-        }),
-        9000,
-        'TRANSCRIBE_TIMEOUT'
-      );
+      let transcript = '';
+      try {
+        const interaction = await withTimeout(
+          clients.audioAi.interactions.create({
+            model: 'gemini-3.5-transcribe',
+            input: [
+              {
+                type: 'audio',
+                data: audioBase64,
+                mime_type: mimeType,
+              },
+              {
+                type: 'text',
+                text: 'Transcribe the spoken words accurately in their original language (Arabic or English). Return only the transcript text.',
+              },
+            ],
+            store: false,
+          }),
+          7500,
+          'TRANSCRIBE_TIMEOUT'
+        );
+        transcript = interaction.output_text?.trim() || '';
+      } catch {
+        transcript = '';
+      }
 
-      const transcript = interaction.output_text?.trim() || '';
+      if (!transcript) {
+        const fallback = await withTimeout(
+          clients.audioAi.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: [
+              {
+                type: 'audio',
+                data: audioBase64,
+                mime_type: mimeType,
+              },
+              {
+                type: 'text',
+                text: 'Transcribe the exact spoken words in this audio (Arabic or English). Output only the spoken sentence, or empty string if silent.',
+              },
+            ],
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            store: false,
+          }),
+          7500,
+          'TRANSCRIBE_FALLBACK_TIMEOUT'
+        );
+        transcript = fallback.output_text?.trim() || '';
+      }
+
       if (!transcript) {
         res.status(422).json({
           errorCode: 'EMPTY_TRANSCRIPT',
@@ -619,19 +700,16 @@ async function startServer(): Promise<void> {
       }
 
       let audioBase64: string | undefined;
-      if (Date.now() >= ttsCooldownUntil) {
-        try {
-          audioBase64 = await synthesizeEnglishSpeech(
-            clients.audioAi,
-            replyText,
-            voice,
-            voiceStyle,
-            4500
-          );
-        } catch {
-          ttsCooldownUntil = Date.now() + 60_000;
-          audioBase64 = undefined;
-        }
+      try {
+        audioBase64 = await synthesizeEnglishSpeech(
+          clients.audioAi,
+          replyText,
+          voice,
+          voiceStyle,
+          7000
+        );
+      } catch {
+        audioBase64 = undefined;
       }
 
       res.json({
