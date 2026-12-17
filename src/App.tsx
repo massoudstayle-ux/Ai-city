@@ -39,6 +39,7 @@ const INITIAL_HUD: GameHudState = {
   isSitting: false,
   nearbyNpc: null,
   activeNpcChat: null,
+  followersNames: [],
   health: 100,
   maxHealth: 100,
   cash: 500,
@@ -201,6 +202,14 @@ export default function App() {
                 <div className="rounded-lg border border-white/15 bg-[#0c121e]/85 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-slate-200 shadow">
                   {hud.districtName}
                 </div>
+                {hud.followersNames.length > 0 && (
+                  <div
+                    dir="rtl"
+                    className="rounded-lg border border-emerald-400/35 bg-[#0c121e]/88 px-2 py-0.5 text-[10px] sm:text-[11px] font-bold text-emerald-300 shadow"
+                  >
+                    مرافقون: {hud.followersNames.join(' · ')}
+                  </div>
+                )}
                 {hud.mission && (
                   <div
                     dir="rtl"
@@ -403,12 +412,15 @@ export default function App() {
               npc={hud.activeNpcChat}
               messages={npcHistories[hud.activeNpcChat.id] ?? []}
               districtName={hud.districtName}
+              timePhase={hud.effectivePhase}
+              weather={hud.effectiveWeather}
               wantedLevel={hud.wantedLevel}
               cash={hud.cash}
               stuntsCompleted={hud.stuntsCompleted}
               missionsCompleted={hud.missionsCompleted}
               muted={hud.muted}
               onAppendMessage={handleAppendNpcMessage}
+              onApplyNpcAction={(payload) => engineRef.current?.applyNpcAiAction(payload)}
               onClose={() => engineRef.current?.endNpcChat()}
             />
           )}

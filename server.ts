@@ -17,6 +17,14 @@ interface WorldContextPayload {
   stuntsCompleted?: number;
   missionsCompleted?: number;
   scared?: boolean;
+  timePhase?: string;
+  weather?: string;
+  npcMood?: string;
+  npcTrust?: number;
+  behaviorMode?: string;
+  memoryNote?: string;
+  nearbyCarSummary?: string;
+  followersCount?: number;
 }
 
 interface NpcVoiceChatRequestBody {
@@ -37,6 +45,135 @@ interface NpcTtsRequestBody {
   text?: string;
   voice?: string;
   voiceStyle?: string;
+}
+
+interface NpcTranscribeRequestBody {
+  audioBase64?: string;
+  mimeType?: string;
+}
+
+type ValidNpcAction =
+  | 'talk'
+  | 'follow'
+  | 'flee'
+  | 'stop_following'
+  | 'cheer'
+  | 'warn_police'
+  | 'gift_cash';
+
+type ValidNpcMood =
+  | 'friendly'
+  | 'excited'
+  | 'nervous'
+  | 'scared'
+  | 'angry'
+  | 'suspicious'
+  | 'proud';
+
+const VALID_ACTIONS = new Set<ValidNpcAction>([
+  'talk',
+  'follow',
+  'flee',
+  'stop_following',
+  'cheer',
+  'warn_police',
+  'gift_cash',
+]);
+
+const VALID_MOODS = new Set<ValidNpcMood>([
+  'friendly',
+  'excited',
+  'nervous',
+  'scared',
+  'angry',
+  'suspicious',
+  'proud',
+]);
+
+const NPC_REPLY_SCHEMA = {
+  type: 'object',
+  properties: {
+    replyText: {
+      type: 'string',
+      description: '1 to 2 short natural spoken English sentences, plain text only.',
+    },
+    action: {
+      type: 'string',
+      enum: ['talk', 'follow', 'flee', 'stop_following', 'cheer', 'warn_police', 'gift_cash'],
+      description:
+        'Physical 3D reaction in the city world matching player intent and character personality.',
+    },
+    mood: {
+      type: 'string',
+      enum: ['friendly', 'excited', 'nervous', 'scared', 'angry', 'suspicious', 'proud'],
+      description: 'Character emotional state after hearing the player.',
+    },
+    trustDelta: {
+      type: 'integer',
+      description: 'Change in trust from -30 (threatened/insulted) to +25 (friendly/kind).',
+    },
+    giftCash: {
+      type: 'integer',
+      description: 'Cash tip 0-60 USD only when action is gift_cash, otherwise 0.',
+    },
+    memorySummary: {
+      type: 'string',
+      description: 'Short 4-10 word memory note about what happened in this interaction.',
+    },
+  },
+  required: ['replyText', 'action', 'mood', 'trustDelta', 'giftCash', 'memorySummary'],
+} as const;
+
+function parseNpcStructuredReply(rawOutput: string): {
+  replyText: string;
+  action: ValidNpcAction;
+  mood: ValidNpcMood;
+  trustDelta: number;
+  giftCash: number;
+  memorySummary: string;
+} {
+  const cleaned = rawOutput.trim();
+  const jsonStart = cleaned.indexOf('{');
+  const jsonEnd = cleaned.lastIndexOf('}');
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+      const replyText = clampText(parsed.replyText, 320);
+      if (replyText) {
+        const rawAction = clampText(parsed.action, 24) as ValidNpcAction;
+        const rawMood = clampText(parsed.mood, 24) as ValidNpcMood;
+        const rawTrust =
+          typeof parsed.trustDelta === 'number' && Number.isFinite(parsed.trustDelta)
+            ? Math.max(-30, Math.min(25, Math.round(parsed.trustDelta)))
+            : 0;
+        const action = VALID_ACTIONS.has(rawAction) ? rawAction : 'talk';
+        const rawGift =
+          action === 'gift_cash' &&
+          typeof parsed.giftCash === 'number' &&
+          Number.isFinite(parsed.giftCash)
+            ? Math.max(10, Math.min(60, Math.round(parsed.giftCash)))
+            : 0;
+        return {
+          replyText,
+          action,
+          mood: VALID_MOODS.has(rawMood) ? rawMood : 'friendly',
+          trustDelta: rawTrust,
+          giftCash: rawGift,
+          memorySummary: clampText(parsed.memorySummary, 90),
+        };
+      }
+    } catch {
+      // Fallback to plain text parsing below
+    }
+  }
+  return {
+    replyText: clampText(cleaned.replace(/^[`"\s]+|[`"\s]+$/g, ''), 320),
+    action: 'talk',
+    mood: 'friendly',
+    trustDelta: 2,
+    giftCash: 0,
+    memorySummary: '',
+  };
 }
 
 const VALID_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
@@ -88,7 +225,7 @@ function sleep(ms: number): Promise<void> {
 
 function isTransientOverload(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? '');
-  return /\b(503|500)\b|UNAVAILABLE|high demand|overloaded|timed out/i.test(raw);
+  return /\b(503|500)\b|UNAVAILABLE|high demand|overloaded|timed out|TIMEOUT/i.test(raw);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
@@ -141,44 +278,60 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
   };
 }
 
+let ttsCooldownUntil = 0;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function synthesizeEnglishSpeech(
   audioAi: GoogleGenAI,
   text: string,
   voice: string,
   voiceStyle: string,
-  timeoutMs = 6500
+  timeoutMs = 4500
 ): Promise<string> {
-  const ttsPromise = audioAi.interactions.create({
-    model: 'gemini-3.8-flash-lite-tts',
-    input: [
-      {
-        type: 'text',
-        text,
-        annotations: [
+  const interaction = await withTimeout(
+    audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [
+        {
+          type: 'text',
+          text,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: voiceStyle,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
           {
-            type: 'speech_metadata',
-            style: voiceStyle,
+            language: 'en-US',
+            voice,
           },
         ],
       },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: 'en-US',
-          voice,
-        },
-      ],
-    },
-    store: false,
-  });
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(() => reject(new Error('TTS_TIMEOUT')), timeoutMs);
-  });
-
-  const interaction = await Promise.race([ttsPromise, timeoutPromise]);
+      store: false,
+    }),
+    timeoutMs,
+    'TTS_TIMEOUT'
+  );
   const audio = interaction.output_audio;
   if (!audio?.data) {
     throw new Error('EMPTY_AUDIO');
@@ -189,7 +342,7 @@ async function synthesizeEnglishSpeech(
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.use('/api', (req: Request, res: Response, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -207,6 +360,69 @@ async function startServer(): Promise<void> {
       ok: true,
       geminiConfigured: Boolean(getGeminiClients()),
     });
+  });
+
+  app.post('/api/npc-transcribe', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as NpcTranscribeRequestBody;
+    const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const rawMime = clampText(body.mimeType, 64).split(';')[0] || 'audio/webm';
+    const mimeType = /^audio\/[a-z0-9.+-]+$/i.test(rawMime) ? rawMime : 'audio/webm';
+
+    if (!audioBase64 || audioBase64.length > 1_800_000) {
+      res.status(400).json({
+        errorCode: 'BAD_REQUEST',
+        error: 'Audio clip is missing or too long.',
+      });
+      return;
+    }
+
+    const clients = getGeminiClients();
+    if (!clients) {
+      res.status(503).json({
+        errorCode: 'MISSING_API_KEY',
+        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const interaction = await withTimeout(
+        clients.audioAi.interactions.create({
+          model: 'gemini-3.5-transcribe',
+          input: [
+            {
+              type: 'audio',
+              data: audioBase64,
+              mime_type: mimeType,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe the spoken words accurately in their original language (Arabic or English). Return only the transcript text.',
+            },
+          ],
+          store: false,
+        }),
+        9000,
+        'TRANSCRIBE_TIMEOUT'
+      );
+
+      const transcript = interaction.output_text?.trim() || '';
+      if (!transcript) {
+        res.status(422).json({
+          errorCode: 'EMPTY_TRANSCRIPT',
+          error: 'لم يتم التقاط كلام واضح، حاول التحدث بصوت أوضح.',
+        });
+        return;
+      }
+
+      res.json({ transcript });
+    } catch (err) {
+      const info = extractErrorDetails(err);
+      res.status(info.status).json({
+        errorCode: info.code,
+        error: info.message,
+      });
+    }
   });
 
   app.post('/api/npc-voice-reply', async (req: Request, res: Response) => {
@@ -258,6 +474,20 @@ async function startServer(): Promise<void> {
         ? Math.max(0, Math.round(ctx.missionsCompleted))
         : 0;
     const isScared = Boolean(ctx.scared);
+    const timePhase = clampText(ctx.timePhase, 24) || 'day';
+    const weather = clampText(ctx.weather, 24) || 'clear';
+    const currentMood = clampText(ctx.npcMood, 24) || 'friendly';
+    const currentTrust =
+      typeof ctx.npcTrust === 'number' && Number.isFinite(ctx.npcTrust)
+        ? Math.max(-100, Math.min(100, Math.round(ctx.npcTrust)))
+        : 10;
+    const behaviorMode = clampText(ctx.behaviorMode, 24) || 'patrol';
+    const memoryNote = clampText(ctx.memoryNote, 140);
+    const nearbyCarSummary = clampText(ctx.nearbyCarSummary, 100);
+    const followersCount =
+      typeof ctx.followersCount === 'number' && Number.isFinite(ctx.followersCount)
+        ? Math.max(0, Math.round(ctx.followersCount))
+        : 0;
 
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -283,25 +513,36 @@ async function startServer(): Promise<void> {
     }
 
     const systemInstruction = [
-      `You are a real street character inside the 3D open-world coastal city game "Midan City" (sunlit waterfront, glass skyscrapers, sports cars, and busy avenues).`,
+      `You are a sentient, realistic street character inside the 3D open-world coastal city game "Midan City" (sunlit waterfront, glass skyscrapers, sports cars, and busy avenues).`,
       `Your identity:`,
       `- Name: ${npcName}`,
       `- Role: ${npcRoleLabel || 'City Resident'}`,
       `- Personality: ${npcPersonality}`,
       npcBackstory ? `- Backstory: ${npcBackstory}` : '',
       npcSpeakingStyle ? `- Speaking style: ${npcSpeakingStyle}` : '',
-      `Live street context around you:`,
-      `- Current district: ${districtName}`,
-      `- Player wanted level: ${wantedLevel} out of 5 stars`,
-      `- Player visible cash: $${cash}, completed missions: ${missions}, stunt jumps: ${stunts}`,
+      `Your live awareness & inner state:`,
+      `- District: ${districtName} | Time: ${timePhase} | Weather: ${weather}`,
+      nearbyCarSummary ? `- Nearby vehicle you can see: ${nearbyCarSummary}` : '',
+      `- Player wanted level: ${wantedLevel}/5 stars | Visible cash: $${cash} | Missions: ${missions} | Stunt jumps: ${stunts} | Followers with player: ${followersCount}`,
+      `- Your current mood: ${currentMood} | Trust in player: ${currentTrust}/100 | Current behavior: ${behaviorMode}`,
+      memoryNote ? `- Memory of player: ${memoryNote}` : '',
       isScared
-        ? `- Note: The player bumped or startled you recently, so react with realistic caution or attitude matching your personality.`
+        ? `- Note: The player bumped or startled you recently, so you are cautious.`
         : '',
-      `Rules for your spoken reply:`,
-      `1. Reply strictly in natural, lively spoken English.`,
-      `2. Keep it concise and punchy (1 to 2 short spoken sentences max) so it sounds great read aloud.`,
-      `3. Plain spoken words only—no emojis, no asterisks, no stage directions, no markdown.`,
-      `4. Stay 100% in character and never mention AI or language models.`,
+      `How to understand intent & choose physical 3D actions:`,
+      `- The player may speak/write in English OR Arabic (understand both naturally!).`,
+      `- Choose "action":`,
+      `  * "flee": if the player threatens, intimidates, insults aggressively, tries to rob/scare you, or shouts threats (unless you are a police officer—officers may choose "warn_police" instead of fleeing!).`,
+      `  * "follow": WHENEVER the player asks you to come with them, walk with them, join them, follow, or accompany them (in English or Arabic like "follow me", "come with me", "تعال معي", "امشي معي", "رافقني") AND trust >= -25 (unless you are police and wantedLevel > 0), you MUST say yes enthusiastically and choose "follow"!`,
+      `  * "stop_following": if currently following and player tells you to wait, stay here, stop following, or says goodbye.`,
+      `  * "cheer": if the player boasts about a cool stunt, gives a warm compliment, or excites you.`,
+      `  * "warn_police": if player threatens a police officer, admits a crime to an officer/elder, or pushes threats too far.`,
+      `  * "gift_cash": rarely, when trust >= 15 and player is friendly or asks politely for a tip/help, give $15-$50.`,
+      `  * "talk": normal conversation.`,
+      `Rules for replyText:`,
+      `1. Reply in natural, expressive spoken English (1 to 2 short spoken sentences max).`,
+      `2. Plain spoken words only—no emojis, no asterisks, no stage directions, no markdown.`,
+      `3. Stay 100% in character and never mention AI, JSON, prompts, or language models.`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -312,43 +553,63 @@ async function startServer(): Promise<void> {
       .join('\n');
     const latestPlayerText = contents[contents.length - 1]?.parts.map((p) => p.text).join(' ') || playerMessage;
     const interactionInput = historyLines
-      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nReply as ${npcName} in 1-2 short natural spoken English sentences.`
-      : latestPlayerText;
+      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nRespond in character as ${npcName} with JSON matching the schema.`
+      : `Player just said: "${latestPlayerText}"\nRespond in character as ${npcName} with JSON matching the schema.`;
 
     try {
       let interaction;
       try {
         interaction = await withRetry(
           () =>
-            clients.audioAi.interactions.create({
-              model: 'gemini-3.5-flash-lite',
-              input: interactionInput,
-              system_instruction: systemInstruction,
-              generation_config: {
-                thinking_level: 'minimal',
-              },
-              stream: false,
-              store: false,
-            }),
+            withTimeout(
+              clients.audioAi.interactions.create({
+                model: 'gemini-3.5-flash-lite',
+                input: interactionInput,
+                system_instruction: systemInstruction,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: NPC_REPLY_SCHEMA,
+                },
+                generation_config: {
+                  thinking_level: 'minimal',
+                },
+                stream: false,
+                store: false,
+              }),
+              12000,
+              'TEXT_TIMEOUT'
+            ),
           2
         );
       } catch (primaryErr) {
         if (!isTransientOverload(primaryErr)) {
           throw primaryErr;
         }
-        interaction = await clients.audioAi.interactions.create({
-          model: 'gemini-4-hydrogen',
-          input: interactionInput,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: 'low',
-          },
-          stream: false,
-          store: false,
-        });
+        interaction = await withTimeout(
+          clients.audioAi.interactions.create({
+            model: 'gemini-4-hydrogen',
+            input: interactionInput,
+            system_instruction: systemInstruction,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: NPC_REPLY_SCHEMA,
+            },
+            generation_config: {
+              thinking_level: 'low',
+            },
+            stream: false,
+            store: false,
+          }),
+          12000,
+          'TEXT_TIMEOUT'
+        );
       }
 
-      const replyText = interaction.output_text?.trim();
+      const rawOutput = interaction.output_text?.trim() || '';
+      const structured = parseNpcStructuredReply(rawOutput);
+      const replyText = structured.replyText;
       if (!replyText) {
         res.status(502).json({
           errorCode: 'EMPTY_REPLY',
@@ -358,20 +619,28 @@ async function startServer(): Promise<void> {
       }
 
       let audioBase64: string | undefined;
-      try {
-        audioBase64 = await synthesizeEnglishSpeech(
-          clients.audioAi,
-          replyText,
-          voice,
-          voiceStyle,
-          6500
-        );
-      } catch {
-        audioBase64 = undefined;
+      if (Date.now() >= ttsCooldownUntil) {
+        try {
+          audioBase64 = await synthesizeEnglishSpeech(
+            clients.audioAi,
+            replyText,
+            voice,
+            voiceStyle,
+            4500
+          );
+        } catch {
+          ttsCooldownUntil = Date.now() + 60_000;
+          audioBase64 = undefined;
+        }
       }
 
       res.json({
         replyText,
+        action: structured.action,
+        mood: structured.mood,
+        trustDelta: structured.trustDelta,
+        giftCash: structured.giftCash,
+        memorySummary: structured.memorySummary,
         ...(audioBase64
           ? { audioBase64, mimeType: 'audio/wav' }
           : { ttsUnavailable: true }),

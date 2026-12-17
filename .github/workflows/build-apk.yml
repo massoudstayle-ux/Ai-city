@@ -46,7 +46,7 @@ jobs:
           const fs = require('fs');
           const path = require('path');
 
-          // 1. Force sensorLandscape in AndroidManifest.xml (handles multiline <activity tags)
+          // 1. Force sensorLandscape & add microphone permissions in AndroidManifest.xml
           const manifestPath = 'android/app/src/main/AndroidManifest.xml';
           let manifest = fs.readFileSync(manifestPath, 'utf8');
           if (/android:screenOrientation\s*=/.test(manifest)) {
@@ -60,9 +60,15 @@ jobs:
               '<activity\n            android:screenOrientation="sensorLandscape"'
             );
           }
+          if (!manifest.includes('android.permission.RECORD_AUDIO')) {
+            manifest = manifest.replace(
+              /<application\b/,
+              '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application'
+            );
+          }
           fs.writeFileSync(manifestPath, manifest);
 
-          // 2. Also lock orientation & immersive fullscreen in MainActivity.java
+          // 2. Also lock orientation, immersive fullscreen & mic permission check in MainActivity.java
           function findMainActivity(dir) {
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
               const full = path.join(dir, entry.name);
@@ -83,8 +89,12 @@ jobs:
             const pkgLine = pkgMatch ? `package ${pkgMatch[1]};` : 'package com.midancity.game3d;';
             java = `${pkgLine}
 
+          import android.Manifest;
           import android.content.pm.ActivityInfo;
+          import android.content.pm.PackageManager;
           import android.os.Bundle;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
@@ -95,6 +105,9 @@ jobs:
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+                  }
                   WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
                   WindowInsetsControllerCompat controller =
                       WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());

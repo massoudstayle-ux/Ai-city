@@ -8,8 +8,14 @@ import {
   Square,
   AudioLines,
   Link2,
+  Mic,
 } from 'lucide-react';
-import { NpcChatTarget } from '../game/types';
+import {
+  NpcActionPayload,
+  NpcAiAction,
+  NpcChatTarget,
+  NpcMood,
+} from '../game/types';
 
 export interface NpcChatMessage {
   id: string;
@@ -21,12 +27,15 @@ interface NpcChatModalProps {
   npc: NpcChatTarget;
   messages: NpcChatMessage[];
   districtName: string;
+  timePhase: string;
+  weather: string;
   wantedLevel: number;
   cash: number;
   stuntsCompleted: number;
   missionsCompleted: number;
   muted: boolean;
   onAppendMessage: (npcId: string, msg: NpcChatMessage) => void;
+  onApplyNpcAction: (payload: NpcActionPayload) => void;
   onClose: () => void;
 }
 
@@ -59,12 +68,33 @@ function isRunningInNativeApk(): boolean {
   };
   return (
     Boolean(w.Capacitor?.isNativePlatform?.()) ||
-    window.location.protocol === 'capacitor:'
+    window.location.protocol === 'capacitor:' ||
+    window.location.protocol === 'file:'
   );
+}
+
+function resolveInitialServerBase(): string {
+  if (BUILD_API_BASE) return BUILD_API_BASE;
+  const stored = readStoredServerUrl();
+  if (stored) return stored;
+  if (isRunningInNativeApk()) return EMBEDDED_SERVER_URL;
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host === 'localhost' && window.location.port !== '3000') {
+      return EMBEDDED_SERVER_URL;
+    }
+  }
+  return '';
 }
 
 interface VoiceApiPayload {
   replyText?: string;
+  action?: NpcAiAction;
+  mood?: NpcMood;
+  trustDelta?: number;
+  giftCash?: number;
+  memorySummary?: string;
+  transcript?: string;
   audioBase64?: string;
   mimeType?: string;
   ttsUnavailable?: boolean;
@@ -91,27 +121,54 @@ function base64ToWavBlobUrl(base64: string, mimeType = 'audio/wav'): string {
   return URL.createObjectURL(blob);
 }
 
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read audio clip'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+const MOOD_LABELS: Record<NpcMood, string> = {
+  friendly: 'ودود',
+  excited: 'متحمس',
+  nervous: 'متوتر',
+  scared: 'خائف',
+  angry: 'غاضب',
+  suspicious: 'مرتاب',
+  proud: 'فخور',
+};
+
 export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   npc,
   messages,
   districtName,
+  timePhase,
+  weather,
   wantedLevel,
   cash,
   stuntsCompleted,
   missionsCompleted,
   muted,
   onAppendMessage,
+  onApplyNpcAction,
   onClose,
 }) => {
   const [inputValue, setInputValue] = useState('');
   const [sending, setSending] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
   const [lastReplyText, setLastReplyText] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const nativeApk = isRunningInNativeApk();
-  const initialServerUrl =
-    BUILD_API_BASE || readStoredServerUrl() || (nativeApk ? EMBEDDED_SERVER_URL : '');
+  const initialServerUrl = resolveInitialServerBase();
 
   const [serverBaseUrl, setServerBaseUrl] = useState<string>(initialServerUrl);
   const [showServerSetup, setShowServerSetup] = useState(false);
@@ -125,11 +182,18 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   const ownedUrlsRef = useRef<Set<string>>(new Set());
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const fleeCloseTimerRef = useRef<number | null>(null);
 
   const latestNpcMessage =
     [...messages].reverse().find((m) => m.sender === 'npc')?.text ||
     lastReplyText ||
     npc.greeting;
+  const latestPlayerMessage =
+    [...messages].reverse().find((m) => m.sender === 'player')?.text || '';
 
   const stopAudio = useCallback(() => {
     if (activeAudioRef.current) {
@@ -210,12 +274,47 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     [stopAudio]
   );
 
+  const cleanupRecorder = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearTimeout(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    audioChunksRef.current = [];
+    if (mountedRef.current) {
+      setIsRecording(false);
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     const ownedUrls = ownedUrlsRef.current;
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      if (fleeCloseTimerRef.current !== null) {
+        window.clearTimeout(fleeCloseTimerRef.current);
+        fleeCloseTimerRef.current = null;
+      }
+      if (recordTimerRef.current !== null) {
+        window.clearTimeout(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      }
       if (activeAudioRef.current) {
         activeAudioRef.current.pause();
         activeAudioRef.current.src = '';
@@ -328,6 +427,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
               stuntsCompleted,
               missionsCompleted,
               scared: npc.scared,
+              timePhase,
+              weather,
+              npcMood: npc.mood,
+              npcTrust: npc.trust,
+              behaviorMode: npc.behaviorMode,
+              memoryNote: npc.memoryNote,
+              nearbyCarSummary: npc.nearbyCarSummary,
+              followersCount: npc.followersCount,
             },
           }),
         });
@@ -341,14 +448,11 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
 
       if (!data) {
-        if (nativeApk) {
-          setShowServerSetup(true);
-          setErrorMsg(
-            'الرابط المضمن يتطلب تسجيل دخول Google من الهاتف. انشر المشروع على Render أو Cloud Run (وصول عام) ثم الصق الرابط واضغط ربط.'
-          );
-        } else {
-          setErrorMsg('Invalid server response from AI voice service.');
-        }
+        setErrorMsg(
+          nativeApk
+            ? 'تعذر قراءة رد الخادم، تأكد من الاتصال بالإنترنت وحاول مجدداً.'
+            : 'Invalid server response from AI voice service.'
+        );
         return;
       }
 
@@ -365,6 +469,27 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         text: data.replyText,
       });
       setLastReplyText(data.replyText);
+
+      if (data.action) {
+        onApplyNpcAction({
+          npcId: npc.id,
+          action: data.action,
+          mood: data.mood,
+          trustDelta: data.trustDelta,
+          giftCash: data.giftCash,
+          memorySummary: data.memorySummary,
+        });
+        if (data.action === 'flee') {
+          if (fleeCloseTimerRef.current !== null) {
+            window.clearTimeout(fleeCloseTimerRef.current);
+          }
+          fleeCloseTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) {
+              onClose();
+            }
+          }, 2200);
+        }
+      }
 
       if (data.audioBase64) {
         const blobUrl = base64ToWavBlobUrl(
@@ -385,15 +510,10 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
         const isTimeout = err instanceof DOMException && err.name === 'AbortError';
-        if (nativeApk) {
-          setShowServerSetup(true);
-        }
         setErrorMsg(
           isTimeout
             ? 'استغرق الخادم وقتاً طويلاً للرد. حاول مرة أخرى.'
-            : nativeApk
-              ? 'تعذر الاتصال بخادم AI من التطبيق (رابط المعاينة محمي بتسجيل دخول Google). افتح Deploy في AI Studio على كمبيوتر أو انشر الخادم على Render ثم الصق الرابط العام في حقل AI Link.'
-              : 'تعذر الاتصال بخادم Gemini. تأكد من تشغيل الخادم وحاول مرة أخرى.'
+            : 'تعذر الاتصال بخادم Gemini. تأكد من الإنترنت وحاول مرة أخرى.'
         );
       }
     } finally {
@@ -401,6 +521,180 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         setSending(false);
         window.setTimeout(() => inputRef.current?.focus(), 40);
       }
+    }
+  };
+
+  const tryBrowserSpeechRecognition = (): boolean => {
+    const w = window as Window & {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+    };
+    const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Rec) return false;
+
+    try {
+      const rec = new Rec();
+      rec.lang = 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      setIsRecording(true);
+      rec.onresult = (ev) => {
+        const text = ev.results?.[0]?.[0]?.transcript?.trim() || '';
+        if (mountedRef.current) {
+          setIsRecording(false);
+          if (text) {
+            void sendMessage(text);
+          }
+        }
+      };
+      rec.onerror = () => {
+        if (mountedRef.current) {
+          setIsRecording(false);
+          setErrorMsg('تعذر التقاط الصوت. اسمح بصلاحية الميكروفون أو اكتب رسالتك.');
+        }
+      };
+      rec.onend = () => {
+        if (mountedRef.current) {
+          setIsRecording(false);
+        }
+      };
+      rec.start();
+      return true;
+    } catch {
+      setIsRecording(false);
+      return false;
+    }
+  };
+
+  const handleToggleMic = async () => {
+    if (sending || transcribing) return;
+
+    if (isRecording) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop();
+      } else {
+        cleanupRecorder();
+      }
+      return;
+    }
+
+    setErrorMsg(null);
+    stopAudio();
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.getUserMedia &&
+      typeof MediaRecorder !== 'undefined'
+    ) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!mountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        mediaStreamRef.current = stream;
+        const mimeOptions = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/mp4',
+          'audio/ogg;codecs=opus',
+        ];
+        const chosenMime =
+          mimeOptions.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+        const recorder = chosenMime
+          ? new MediaRecorder(stream, { mimeType: chosenMime })
+          : new MediaRecorder(stream);
+
+        audioChunksRef.current = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            audioChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          const chunks = audioChunksRef.current.slice();
+          const finalMime = recorder.mimeType || chosenMime || 'audio/webm';
+          if (recordTimerRef.current !== null) {
+            window.clearTimeout(recordTimerRef.current);
+            recordTimerRef.current = null;
+          }
+          if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+            mediaStreamRef.current = null;
+          }
+          mediaRecorderRef.current = null;
+          audioChunksRef.current = [];
+          if (!mountedRef.current) return;
+          setIsRecording(false);
+
+          const audioBlob = new Blob(chunks, { type: finalMime });
+          if (audioBlob.size < 450) {
+            setErrorMsg('التسجيل قصير جداً، اضغط الميكروفون وتكلم بوضوح.');
+            return;
+          }
+
+          setTranscribing(true);
+          void (async () => {
+            try {
+              const audioBase64 = await blobToBase64(audioBlob);
+              const res = await fetch(`${serverBaseUrl}/api/npc-transcribe`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ audioBase64, mimeType: finalMime }),
+              });
+              const raw = await res.text();
+              const data = tryParseJson(raw);
+              if (!mountedRef.current) return;
+              if (!res.ok || !data?.transcript) {
+                setErrorMsg(data?.error || 'لم يتم التعرف على الصوت، حاول مجدداً.');
+                return;
+              }
+              await sendMessage(data.transcript);
+            } catch {
+              if (mountedRef.current) {
+                setErrorMsg('تعذر إرسال الصوت إلى الخادم.');
+              }
+            } finally {
+              if (mountedRef.current) {
+                setTranscribing(false);
+              }
+            }
+          })();
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start(250);
+        setIsRecording(true);
+        recordTimerRef.current = window.setTimeout(() => {
+          if (mediaRecorderRef.current?.state === 'recording') {
+            mediaRecorderRef.current.stop();
+          }
+        }, 12000);
+        return;
+      } catch {
+        // Fallback to browser SpeechRecognition below if mic stream blocked or unsupported
+      }
+    }
+
+    if (!tryBrowserSpeechRecognition()) {
+      setErrorMsg('الميكروفون غير متاح أو مرفوض الصلاحية. يمكنك الكتابة مباشرة.');
     }
   };
 
@@ -482,15 +776,35 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
               {npc.roleLabel}
             </span>
             <span
-              className={`ml-1 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                sending
-                  ? 'bg-amber-500/15 text-amber-200'
-                  : isSpeaking
-                    ? 'bg-sky-500/20 text-sky-300'
-                    : 'bg-white/8 text-slate-300'
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                npc.behaviorMode === 'follow'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : npc.behaviorMode === 'flee' || npc.mood === 'scared'
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : 'bg-white/10 text-slate-200'
               }`}
             >
-              {sending ? (
+              {npc.behaviorMode === 'follow' ? 'يرافقك' : MOOD_LABELS[npc.mood] || 'ودود'}
+            </span>
+            <span
+              className={`ml-0.5 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                isRecording
+                  ? 'bg-rose-500/25 text-rose-200'
+                  : transcribing || sending
+                    ? 'bg-amber-500/15 text-amber-200'
+                    : isSpeaking
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'bg-white/8 text-slate-300'
+              }`}
+            >
+              {isRecording ? (
+                <span>Listening...</span>
+              ) : transcribing ? (
+                <>
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <span>Voice...</span>
+                </>
+              ) : sending ? (
                 <>
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
                   <span>Thinking...</span>
@@ -501,7 +815,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                   <span>Speaking...</span>
                 </>
               ) : (
-                <span>Voice · EN</span>
+                <span>Text · Mic</span>
               )}
             </span>
           </div>
@@ -512,15 +826,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                 type="button"
                 onClick={() => setShowServerSetup((prev) => !prev)}
                 aria-label="رابط الخادم"
-                title="رابط خادم الذكاء الاصطناعي"
-                className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-[10px] font-bold transition-colors ${
+                title="تغيير رابط الخادم"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
                   showServerSetup
                     ? 'border-amber-400 bg-amber-500 text-slate-950'
-                    : 'border-white/15 bg-slate-800/80 text-amber-300 hover:bg-slate-700'
+                    : 'border-white/15 bg-slate-800/80 text-slate-300 hover:bg-slate-700'
                 }`}
               >
-                <Link2 className="h-3 w-3" />
-                <span>AI Link</span>
+                <Link2 className="h-3.5 w-3.5" />
               </button>
             )}
             {(lastAudioUrl || latestNpcMessage) && (
@@ -561,6 +874,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
             <button
               type="button"
               onClick={() => {
+                cleanupRecorder();
                 stopAudio();
                 onClose();
               }}
@@ -596,14 +910,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
           </div>
         )}
 
-        {/* Embedded Server URL Bar (Always openable via AI Link in APK or on error) */}
+        {/* Optional Server Override Bar */}
         {showServerSetup && (
           <div
             dir="rtl"
             className="border-b border-amber-400/25 bg-slate-900/95 px-3 py-2 text-right"
           >
             <div className="mb-1 text-[10px] font-semibold text-amber-200">
-              رابط خادم الذكاء الاصطناعي (مضمّن افتراضياً · يمكنك استبداله برابط Render أو Cloud Run):
+              رابط الخادم مضمّن تلقائياً ({EMBEDDED_SERVER_URL}):
             </div>
             <form
               dir="ltr"
@@ -629,32 +943,68 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
           </div>
         )}
 
-        {/* Slim Latest NPC Reply Line (Ensures reply is visible even if TTS quota is busy) */}
-        {latestNpcMessage && (
-          <div className="border-b border-white/10 bg-slate-900/55 px-3 py-1.5 text-xs leading-snug text-slate-100">
-            <span className="font-bold text-amber-300">{npc.name}: </span>
-            <span>{latestNpcMessage}</span>
+        {/* Compact Live Conversation Line (Shows voice-transcribed speech & NPC response) */}
+        {(latestPlayerMessage || latestNpcMessage) && (
+          <div className="border-b border-white/10 bg-slate-900/55 px-3 py-1.5 text-xs leading-snug text-slate-100 space-y-0.5">
+            {latestPlayerMessage && (
+              <div className="truncate text-[11px] text-slate-300">
+                <span className="font-bold text-sky-300">You: </span>
+                <span>{latestPlayerMessage}</span>
+              </div>
+            )}
+            {latestNpcMessage && (
+              <div>
+                <span className="font-bold text-amber-300">{npc.name}: </span>
+                <span>{latestNpcMessage}</span>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Slim English Text Input Bar */}
+        {/* Dual Text + Mic Voice Input Bar */}
         <form
           onSubmit={handleSubmit}
-          className="flex items-center gap-2 px-2.5 py-2"
+          className="flex items-center gap-1.5 px-2.5 py-2"
         >
+          <button
+            type="button"
+            disabled={sending || transcribing}
+            onClick={() => void handleToggleMic()}
+            aria-label={isRecording ? 'إيقاف وإرسال الصوت' : 'تحدث بالميكروفون'}
+            title={isRecording ? 'اضغط لإرسال الصوت' : 'إدخال صوتي (عربي / إنجليزي)'}
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-all active:scale-95 disabled:opacity-45 ${
+              isRecording
+                ? 'border-rose-400 bg-rose-500 text-white animate-pulse'
+                : 'border-white/15 bg-slate-800/90 text-sky-300 hover:bg-slate-700'
+            }`}
+          >
+            {transcribing ? (
+              <Loader2 className="h-4 w-4 animate-spin text-amber-300" />
+            ) : isRecording ? (
+              <Square className="h-3.5 w-3.5 fill-white text-white" />
+            ) : (
+              <Mic className="h-4 w-4" />
+            )}
+          </button>
+
           <input
             ref={inputRef}
             type="text"
             value={inputValue}
             maxLength={400}
-            disabled={sending}
+            disabled={sending || transcribing || isRecording}
             onChange={(e) => setInputValue(e.target.value)}
-            placeholder={`Talk to ${npc.name} in English...`}
+            placeholder={
+              isRecording
+                ? 'جاري الاستماع... اضغط المربع للإرسال'
+                : `اكتب أو اضغط الميكروفون للتحدث مع ${npc.name}...`
+            }
             className="h-9 flex-1 rounded-xl border border-white/15 bg-slate-900/90 px-3 text-xs text-white placeholder:text-slate-400 focus:border-amber-400 focus:outline-none disabled:opacity-60"
           />
+
           <button
             type="submit"
-            disabled={sending || !inputValue.trim()}
+            disabled={sending || transcribing || isRecording || !inputValue.trim()}
             aria-label="Send message"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-slate-950 hover:bg-amber-400 active:scale-95 disabled:opacity-45 transition-all"
           >

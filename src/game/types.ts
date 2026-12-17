@@ -58,6 +58,35 @@ export interface MissionInfo {
   active: boolean;
 }
 
+export type NpcAiAction =
+  | 'talk'
+  | 'follow'
+  | 'flee'
+  | 'stop_following'
+  | 'cheer'
+  | 'warn_police'
+  | 'gift_cash';
+
+export type NpcMood =
+  | 'friendly'
+  | 'excited'
+  | 'nervous'
+  | 'scared'
+  | 'angry'
+  | 'suspicious'
+  | 'proud';
+
+export type NpcBehaviorMode = 'patrol' | 'follow' | 'flee' | 'cheer' | 'wait';
+
+export interface NpcActionPayload {
+  npcId: string;
+  action: NpcAiAction;
+  mood?: NpcMood;
+  trustDelta?: number;
+  giftCash?: number;
+  memorySummary?: string;
+}
+
 export interface NpcChatTarget {
   id: string;
   name: string;
@@ -70,6 +99,12 @@ export interface NpcChatTarget {
   greeting: string;
   quickPrompts: string[];
   scared: boolean;
+  behaviorMode: NpcBehaviorMode;
+  mood: NpcMood;
+  trust: number;
+  memoryNote: string;
+  nearbyCarSummary: string;
+  followersCount: number;
 }
 
 export interface GameHudState {
@@ -86,6 +121,7 @@ export interface GameHudState {
   isSitting: boolean;
   nearbyNpc: NpcChatTarget | null;
   activeNpcChat: NpcChatTarget | null;
+  followersNames: string[];
   health: number;
   maxHealth: number;
   cash: number;
