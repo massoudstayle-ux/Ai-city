@@ -145,38 +145,40 @@ async function synthesizeEnglishSpeech(
   audioAi: GoogleGenAI,
   text: string,
   voice: string,
-  voiceStyle: string
+  voiceStyle: string,
+  timeoutMs = 6500
 ): Promise<string> {
-  const interaction = await withRetry(
-    () =>
-      audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
+  const ttsPromise = audioAi.interactions.create({
+    model: 'gemini-3.8-flash-lite-tts',
+    input: [
+      {
+        type: 'text',
+        text,
+        annotations: [
           {
-            type: 'text',
-            text,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style: voiceStyle,
-              },
-            ],
+            type: 'speech_metadata',
+            style: voiceStyle,
           },
         ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice,
-            },
-          ],
+      },
+    ],
+    response_format: { type: 'audio' },
+    generation_config: {
+      speech_config: [
+        {
+          language: 'en-US',
+          voice,
         },
-        store: false,
-      }),
-    2
-  );
+      ],
+    },
+    store: false,
+  });
 
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error('TTS_TIMEOUT')), timeoutMs);
+  });
+
+  const interaction = await Promise.race([ttsPromise, timeoutPromise]);
   const audio = interaction.output_audio;
   if (!audio?.data) {
     throw new Error('EMPTY_AUDIO');
@@ -355,17 +357,24 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const audioBase64 = await synthesizeEnglishSpeech(
-        clients.audioAi,
-        replyText,
-        voice,
-        voiceStyle
-      );
+      let audioBase64: string | undefined;
+      try {
+        audioBase64 = await synthesizeEnglishSpeech(
+          clients.audioAi,
+          replyText,
+          voice,
+          voiceStyle,
+          6500
+        );
+      } catch {
+        audioBase64 = undefined;
+      }
 
       res.json({
         replyText,
-        audioBase64,
-        mimeType: 'audio/wav',
+        ...(audioBase64
+          ? { audioBase64, mimeType: 'audio/wav' }
+          : { ttsUnavailable: true }),
       });
     } catch (err) {
       const info = extractErrorDetails(err);

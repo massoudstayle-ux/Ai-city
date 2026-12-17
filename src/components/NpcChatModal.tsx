@@ -67,6 +67,7 @@ interface VoiceApiPayload {
   replyText?: string;
   audioBase64?: string;
   mimeType?: string;
+  ttsUnavailable?: boolean;
   error?: string;
   ok?: boolean;
   geminiConfigured?: boolean;
@@ -104,9 +105,9 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
 }) => {
   const [inputValue, setInputValue] = useState('');
   const [sending, setSending] = useState(false);
-  const [loadingGreeting, setLoadingGreeting] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
+  const [lastReplyText, setLastReplyText] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const nativeApk = isRunningInNativeApk();
   const initialServerUrl =
@@ -121,10 +122,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
-  const greetingCacheRef = useRef<Map<string, string>>(new Map());
   const ownedUrlsRef = useRef<Set<string>>(new Set());
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+
+  const latestNpcMessage =
+    [...messages].reverse().find((m) => m.sender === 'npc')?.text ||
+    lastReplyText ||
+    npc.greeting;
 
   const stopAudio = useCallback(() => {
     if (activeAudioRef.current) {
@@ -132,10 +137,54 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       activeAudioRef.current.src = '';
       activeAudioRef.current = null;
     }
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // Ignore speechSynthesis errors on unsupported WebViews
+    }
     if (mountedRef.current) {
       setIsSpeaking(false);
     }
   }, []);
+
+  const speakWithDeviceTts = useCallback(
+    (text: string): boolean => {
+      try {
+        if (
+          typeof window === 'undefined' ||
+          !('speechSynthesis' in window) ||
+          typeof SpeechSynthesisUtterance === 'undefined'
+        ) {
+          return false;
+        }
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'en-US';
+        utterance.rate = 1;
+        utterance.pitch = 1;
+        const finish = () => {
+          if (mountedRef.current) {
+            setIsSpeaking(false);
+          }
+        };
+        utterance.onend = finish;
+        utterance.onerror = finish;
+        if (mountedRef.current) {
+          setIsSpeaking(true);
+        }
+        window.speechSynthesis.speak(utterance);
+        return true;
+      } catch {
+        if (mountedRef.current) {
+          setIsSpeaking(false);
+        }
+        return false;
+      }
+    },
+    []
+  );
 
   const playAudioUrl = useCallback(
     (url: string) => {
@@ -164,7 +213,6 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   useEffect(() => {
     mountedRef.current = true;
     const ownedUrls = ownedUrlsRef.current;
-    const greetingCache = greetingCacheRef.current;
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
@@ -173,77 +221,40 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         activeAudioRef.current.src = '';
         activeAudioRef.current = null;
       }
+      try {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
       ownedUrls.forEach((url) => URL.revokeObjectURL(url));
       ownedUrls.clear();
-      greetingCache.clear();
     };
   }, []);
 
   useEffect(() => {
-    const seq = ++requestSeqRef.current;
+    requestSeqRef.current += 1;
     setErrorMsg(null);
     setInputValue('');
+    setLastAudioUrl(null);
+    setLastReplyText(npc.greeting);
     stopAudio();
-
-    const cachedGreeting = greetingCacheRef.current.get(npc.id) ?? null;
-    setLastAudioUrl(cachedGreeting);
 
     const focusTimer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 60);
 
     if (isRunningInNativeApk() && !serverBaseUrl) {
-      setLoadingGreeting(false);
       setErrorMsg(
         'لتشغيل صوت الذكاء الاصطناعي داخل APK، أدخل رابط الخادم المنشور (Deploy) أو اضبط API_BASE_URL عند البناء.'
       );
       return () => window.clearTimeout(focusTimer);
     }
 
-    if (muted) {
-      setLoadingGreeting(false);
-      return () => window.clearTimeout(focusTimer);
+    if (!muted && npc.greeting) {
+      speakWithDeviceTts(npc.greeting);
     }
-
-    if (cachedGreeting) {
-      setLoadingGreeting(false);
-      playAudioUrl(cachedGreeting);
-      return () => window.clearTimeout(focusTimer);
-    }
-
-    setLoadingGreeting(true);
-    void (async () => {
-      try {
-        const res = await fetch(`${serverBaseUrl}/api/npc-tts`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: npc.greeting,
-            voice: npc.voice,
-            voiceStyle: npc.voiceStyle,
-          }),
-        });
-        const rawText = await res.text();
-        const data = tryParseJson(rawText);
-        if (!mountedRef.current || requestSeqRef.current !== seq) return;
-        if (!res.ok || !data?.audioBase64) return;
-
-        const blobUrl = base64ToWavBlobUrl(
-          data.audioBase64,
-          data.mimeType || 'audio/wav'
-        );
-        ownedUrlsRef.current.add(blobUrl);
-        greetingCacheRef.current.set(npc.id, blobUrl);
-        setLastAudioUrl(blobUrl);
-        playAudioUrl(blobUrl);
-      } catch {
-        // Greeting audio is best-effort; user can type immediately.
-      } finally {
-        if (mountedRef.current && requestSeqRef.current === seq) {
-          setLoadingGreeting(false);
-        }
-      }
-    })();
 
     return () => {
       window.clearTimeout(focusTimer);
@@ -251,11 +262,9 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
   }, [
     npc.id,
     npc.greeting,
-    npc.voice,
-    npc.voiceStyle,
     muted,
     serverBaseUrl,
-    playAudioUrl,
+    speakWithDeviceTts,
     stopAudio,
   ]);
 
@@ -266,7 +275,6 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     const seq = ++requestSeqRef.current;
     setErrorMsg(null);
     setInputValue('');
-    setLoadingGreeting(false);
     stopAudio();
 
     const playerMsg: NpcChatMessage = {
@@ -280,7 +288,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       text: m.text,
     }));
 
-    // Stored in hidden conversation memory for multi-turn context only (never displayed as text).
+    // Stored in conversation memory for multi-turn context.
     onAppendMessage(npc.id, playerMsg);
     setSending(true);
 
@@ -294,7 +302,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       }
 
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 30000);
       let res: Response;
       let rawText: string;
       try {
@@ -344,9 +352,9 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         return;
       }
 
-      if (!res.ok || !data.replyText || !data.audioBase64) {
+      if (!res.ok || !data.replyText) {
         setErrorMsg(
-          data.error || 'Could not get a voice reply right now. Try again.'
+          data.error || 'Could not get a reply right now. Try again.'
         );
         return;
       }
@@ -356,14 +364,24 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         sender: 'npc',
         text: data.replyText,
       });
+      setLastReplyText(data.replyText);
 
-      const blobUrl = base64ToWavBlobUrl(
-        data.audioBase64,
-        data.mimeType || 'audio/wav'
-      );
-      ownedUrlsRef.current.add(blobUrl);
-      setLastAudioUrl(blobUrl);
-      playAudioUrl(blobUrl);
+      if (data.audioBase64) {
+        const blobUrl = base64ToWavBlobUrl(
+          data.audioBase64,
+          data.mimeType || 'audio/wav'
+        );
+        ownedUrlsRef.current.add(blobUrl);
+        setLastAudioUrl(blobUrl);
+        if (!muted) {
+          playAudioUrl(blobUrl);
+        }
+      } else {
+        setLastAudioUrl(null);
+        if (!muted) {
+          speakWithDeviceTts(data.replyText);
+        }
+      }
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
         const isTimeout = err instanceof DOMException && err.name === 'AbortError';
@@ -465,7 +483,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
             </span>
             <span
               className={`ml-1 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                sending || loadingGreeting
+                sending
                   ? 'bg-amber-500/15 text-amber-200'
                   : isSpeaking
                     ? 'bg-sky-500/20 text-sky-300'
@@ -477,18 +495,13 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
                   <span>Thinking...</span>
                 </>
-              ) : loadingGreeting ? (
-                <>
-                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  <span>Voice...</span>
-                </>
               ) : isSpeaking ? (
                 <>
                   <AudioLines className="h-2.5 w-2.5 animate-pulse" />
                   <span>Speaking...</span>
                 </>
               ) : (
-                <span>Voice only · EN</span>
+                <span>Voice · EN</span>
               )}
             </span>
           </div>
@@ -510,15 +523,17 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                 <span>AI Link</span>
               </button>
             )}
-            {lastAudioUrl && (
+            {(lastAudioUrl || latestNpcMessage) && (
               <button
                 type="button"
                 disabled={sending}
                 onClick={() => {
                   if (isSpeaking) {
                     stopAudio();
-                  } else {
+                  } else if (lastAudioUrl) {
                     playAudioUrl(lastAudioUrl);
+                  } else if (latestNpcMessage) {
+                    speakWithDeviceTts(latestNpcMessage);
                   }
                 }}
                 aria-label={isSpeaking ? 'Stop voice' : 'Replay voice'}
@@ -611,6 +626,14 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
                 {testingServer ? '...' : 'ربط'}
               </button>
             </form>
+          </div>
+        )}
+
+        {/* Slim Latest NPC Reply Line (Ensures reply is visible even if TTS quota is busy) */}
+        {latestNpcMessage && (
+          <div className="border-b border-white/10 bg-slate-900/55 px-3 py-1.5 text-xs leading-snug text-slate-100">
+            <span className="font-bold text-amber-300">{npc.name}: </span>
+            <span>{latestNpcMessage}</span>
           </div>
         )}
 
