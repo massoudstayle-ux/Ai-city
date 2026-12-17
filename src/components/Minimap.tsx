@@ -106,6 +106,46 @@ export const Minimap: React.FC<MinimapProps> = ({
       } else if (ent.type === 'ramp') {
         ctx.fillStyle = '#fbbf24';
         ctx.fillRect(ex - 3, ey - 2, 6, 4);
+      } else if (ent.type === 'hospital') {
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(ex - 5, ey - 5, 10, 10);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(ex - 3, ey - 1, 6, 2);
+        ctx.fillRect(ex - 1, ey - 3, 2, 6);
+      } else if (ent.type === 'police_hq') {
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(ex - 5, ey - 5, 10, 10);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 7px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('P', ex, ey + 0.5);
+      } else if (ent.type === 'restaurant') {
+        ctx.fillStyle = '#f97316';
+        ctx.fillRect(ex - 4, ey - 4, 8, 8);
+        ctx.strokeStyle = '#fff7ed';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(ex - 4, ey - 4, 8, 8);
+      } else if (ent.type === 'cafe') {
+        ctx.fillStyle = '#d97706';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fef3c7';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else if (ent.type === 'nightclub') {
+        ctx.fillStyle = '#d946ef';
+        ctx.beginPath();
+        ctx.moveTo(ex, ey - 5);
+        ctx.lineTo(ex + 5, ey);
+        ctx.lineTo(ex, ey + 5);
+        ctx.lineTo(ex - 5, ey);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#fdf4ff';
+        ctx.lineWidth = 1;
+        ctx.stroke();
       } else if (ent.type === 'police') {
         ctx.fillStyle = wantedLevel > 0 ? '#ef4444' : '#60a5fa';
         ctx.beginPath();

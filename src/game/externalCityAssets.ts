@@ -48,6 +48,24 @@ export interface PlazaSlot {
   proceduralMeshes: THREE.Object3D[];
 }
 
+export type VenueSlotKind =
+  | 'hospital'
+  | 'police_hq'
+  | 'restaurant'
+  | 'restaurant_diner'
+  | 'cafe'
+  | 'cafe_beach'
+  | 'nightclub';
+
+export interface VenueSlot {
+  id: string;
+  kind: VenueSlotKind;
+  cx: number;
+  cz: number;
+  groundY: number;
+  proceduralMeshes: THREE.Object3D[];
+}
+
 export interface CityExternalUpgradeTargets {
   scene: THREE.Scene;
   asphaltMat: THREE.MeshStandardMaterial;
@@ -58,12 +76,14 @@ export interface CityExternalUpgradeTargets {
   plazaWalkMat: THREE.MeshStandardMaterial;
   buildingSlots: BuildingSlot[];
   plazaSlots: PlazaSlot[];
+  venueSlots: VenueSlot[];
   benchSpots: BenchSpot[];
   proceduralBenchMeshes: THREE.Object3D[];
   shadeTreePositions: Array<[number, number, number]>;
   proceduralShadeMeshes: THREE.Object3D[];
   podiumWallMat: THREE.Material;
   nightGlowMaterials: THREE.MeshStandardMaterial[];
+  nightclubGlowMaterials: THREE.MeshStandardMaterial[];
 }
 
 let sharedGlbLoader: GLTFLoader | null = null;
@@ -326,6 +346,32 @@ function groundAndScaleModel(
   void center;
 }
 
+function placeVenueProp(
+  parent: THREE.Group,
+  tpl: THREE.Group,
+  ox: number,
+  oy: number,
+  oz: number,
+  rotY: number,
+  targetSpanXZ?: number,
+  targetHeight?: number
+): THREE.Group {
+  const pivot = new THREE.Group();
+  pivot.position.set(ox, oy, oz);
+  pivot.rotation.y = rotY;
+  const clone = tpl.clone(true);
+  groundAndScaleModel(clone, targetSpanXZ, targetHeight);
+  pivot.add(clone);
+  parent.add(pivot);
+  return pivot;
+}
+
+function getObjectHeight(obj: THREE.Object3D): number {
+  obj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj);
+  return Math.max(0.1, box.max.y - box.min.y);
+}
+
 function buildBotanicalTreeTemplate(
   presetName: string,
   seed: number,
@@ -498,9 +544,15 @@ export function upgradeCityWithExternalAssets(
   const loadGroundPbrMaps = options?.loadGroundPbrMaps ?? !isMobile;
   const pendingTasks: Array<Promise<unknown>> = [];
 
+  const venueSlots = targets.venueSlots || [];
   const totalUnits =
     5 + // ground surface sets
     (targets.plazaSlots.length > 0 ? 1 : 0) +
+    (venueSlots.some((v) => v.kind === 'hospital') ? 1 : 0) +
+    (venueSlots.some((v) => v.kind === 'police_hq') ? 1 : 0) +
+    (venueSlots.some((v) => v.kind === 'restaurant' || v.kind === 'restaurant_diner') ? 1 : 0) +
+    (venueSlots.some((v) => v.kind === 'cafe' || v.kind === 'cafe_beach') ? 1 : 0) +
+    (venueSlots.some((v) => v.kind === 'nightclub') ? 1 : 0) +
     (targets.benchSpots.length > 0 ? 1 : 0) +
     DOWNTOWN_BUILDINGS.length +
     MIDRISE_BUILDINGS.length;
@@ -795,6 +847,238 @@ export function upgradeCityWithExternalAssets(
           // Keep procedural plaza centerpiece on unexpected offline failure
         }),
       'جاري تجهيز الساحة والحدائق...'
+    );
+  }
+
+  // 2b. Upgrade City Venues (Hospital, Police HQ, Restaurants, Cafes, Nightclub) with Internet GLBs
+  const clearVenuePlaceholders = (venue: VenueSlot) => {
+    for (const oldMesh of venue.proceduralMeshes) {
+      targets.scene.remove(oldMesh);
+    }
+  };
+
+  if (venueSlots.some((v) => v.kind === 'hospital')) {
+    trackUnit(
+      Promise.all([
+        loadPropGlb('multi-storey-ward-block-2bac82.glb', maxAnisotropy, isMobile),
+        loadPropGlb('emergency-entrance-block-9e5caf.glb', maxAnisotropy, isMobile),
+        loadPropGlb('ambulance-van-29919a.glb', maxAnisotropy, isMobile),
+        loadPropGlb('rooftop-helipad-deck-24e53c.glb', maxAnisotropy, isMobile),
+        loadPropGlb('air-ambulance-helicopter-ed9acc.glb', maxAnisotropy, isMobile),
+        loadPropGlb('wayfinding-totem-sign-dbb4be.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([wardTpl, erTpl, ambTpl, padTpl, heliTpl, totemTpl]) => {
+          if (isDisposed()) return;
+          for (const venue of venueSlots) {
+            if (venue.kind !== 'hospital') continue;
+            clearVenuePlaceholders(venue);
+            const g = new THREE.Group();
+            g.position.set(venue.cx, venue.groundY, venue.cz);
+
+            const ward = placeVenueProp(g, wardTpl, -3.4, 0, -2.8, 0, 14.2);
+            const wardH = getObjectHeight(ward);
+            placeVenueProp(g, erTpl, 5.4, 0, -3.0, Math.PI * 0.5, 7.6);
+            placeVenueProp(g, ambTpl, 7.2, 0, 6.2, Math.PI, 4.9);
+            placeVenueProp(g, padTpl, -3.4, wardH, -2.8, 0, 7.4);
+            placeVenueProp(g, heliTpl, -3.4, wardH + 0.35, -2.8, Math.PI * 0.25, 6.2);
+            placeVenueProp(g, totemTpl, 10.6, 0, 10.2, -Math.PI * 0.25, undefined, 3.2);
+
+            targets.scene.add(g);
+          }
+        })
+        .catch(() => {}),
+      'جاري بناء المستشفى العام...'
+    );
+  }
+
+  if (venueSlots.some((v) => v.kind === 'police_hq')) {
+    trackUnit(
+      Promise.all([
+        loadPropGlb('art-deco-administration-building-7ccfb6.glb', maxAnisotropy, isMobile),
+        loadPropGlb('koban-police-box-28ab34.glb', maxAnisotropy, isMobile),
+        loadPropGlb('police-cruiser-a2d25e.glb', maxAnisotropy, isMobile),
+        loadPropGlb('police-barricade-0bbf37.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([hqTpl, kobanTpl, cruiserTpl, barricadeTpl]) => {
+          if (isDisposed()) return;
+          for (const venue of venueSlots) {
+            if (venue.kind !== 'police_hq') continue;
+            clearVenuePlaceholders(venue);
+            const g = new THREE.Group();
+            g.position.set(venue.cx, venue.groundY, venue.cz);
+
+            placeVenueProp(g, hqTpl, 2.2, 0, -3.2, 0, 14.5);
+            placeVenueProp(g, kobanTpl, -7.8, 0, 7.4, Math.PI * 0.25, 3.8);
+            placeVenueProp(g, cruiserTpl, -1.5, 0, 7.8, Math.PI * 0.5, 4.8);
+            placeVenueProp(g, barricadeTpl, 5.5, 0, 9.6, 0, 2.6);
+            placeVenueProp(g, barricadeTpl, 9.0, 0, 9.6, 0, 2.6);
+
+            targets.scene.add(g);
+          }
+        })
+        .catch(() => {}),
+      'جاري بناء مركز الشرطة...'
+    );
+  }
+
+  if (venueSlots.some((v) => v.kind === 'restaurant' || v.kind === 'restaurant_diner')) {
+    trackUnit(
+      Promise.all([
+        loadPropGlb('corner-restaurant-unit-d85304.glb', maxAnisotropy, isMobile),
+        loadPropGlb('curbside-dining-shed-606329.glb', maxAnisotropy, isMobile),
+        loadPropGlb('street-diner-40fc87.glb', maxAnisotropy, isMobile),
+        loadPropGlb('food-truck-3c4e0e.glb', maxAnisotropy, isMobile),
+        loadPropGlb('diner-sign-ab5f0a.glb', maxAnisotropy, isMobile),
+        loadPropGlb('patio-heater-1559f3.glb', maxAnisotropy, isMobile),
+        loadPropGlb('cafe-table-set-1868d1.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([restTpl, shedTpl, dinerTpl, truckTpl, signTpl, heaterTpl, tableTpl]) => {
+          if (isDisposed()) return;
+          for (const venue of venueSlots) {
+            if (venue.kind === 'restaurant') {
+              clearVenuePlaceholders(venue);
+              const g = new THREE.Group();
+              g.position.set(venue.cx, venue.groundY, venue.cz);
+              placeVenueProp(g, restTpl, -2.5, 0, -2.8, 0, 13.0);
+              placeVenueProp(g, shedTpl, 5.4, 0, 5.8, Math.PI, 7.6);
+              placeVenueProp(g, heaterTpl, 0.8, 0, 6.2, 0, undefined, 2.3);
+              placeVenueProp(g, heaterTpl, 9.4, 0, 6.2, 0, undefined, 2.3);
+              placeVenueProp(g, tableTpl, -4.6, 0, 6.6, 0.2, 2.2);
+              targets.scene.add(g);
+            } else if (venue.kind === 'restaurant_diner') {
+              clearVenuePlaceholders(venue);
+              const g = new THREE.Group();
+              g.position.set(venue.cx, venue.groundY, venue.cz);
+              placeVenueProp(g, dinerTpl, 2.4, 0, -3.0, Math.PI, 13.2);
+              placeVenueProp(g, truckTpl, -6.4, 0, 6.2, Math.PI * 0.5, 5.4);
+              placeVenueProp(g, signTpl, -9.2, 0, -7.8, Math.PI * 0.25, undefined, 4.6);
+              placeVenueProp(g, tableTpl, 2.4, 0, 6.4, 0, 2.2);
+              placeVenueProp(g, tableTpl, 6.2, 0, 6.4, 0.4, 2.2);
+              targets.scene.add(g);
+            }
+          }
+        })
+        .catch(() => {}),
+      'جاري تجهيز المطاعم...'
+    );
+  }
+
+  if (venueSlots.some((v) => v.kind === 'cafe' || v.kind === 'cafe_beach')) {
+    trackUnit(
+      Promise.all([
+        loadPropGlb('cafe-storefront-unit-443728.glb', maxAnisotropy, isMobile),
+        loadPropGlb('beach-cafe-kiosk-9e8f6d.glb', maxAnisotropy, isMobile),
+        loadPropGlb('coffee-kiosk-406d3e.glb', maxAnisotropy, isMobile),
+        loadPropGlb('cafe-table-set-1868d1.glb', maxAnisotropy, isMobile),
+        loadPropGlb('cafe-parasol-61a313.glb', maxAnisotropy, isMobile),
+        loadPropGlb('potted-olive-tree-7eee05.glb', maxAnisotropy, isMobile),
+        loadPropGlb('festoon-light-run-45629f.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([cafeTpl, beachCafeTpl, kioskTpl, tableTpl, parasolTpl, oliveTpl, festoonTpl]) => {
+          if (isDisposed()) return;
+          for (const venue of venueSlots) {
+            if (venue.kind === 'cafe') {
+              clearVenuePlaceholders(venue);
+              const g = new THREE.Group();
+              g.position.set(venue.cx, venue.groundY, venue.cz);
+              placeVenueProp(g, cafeTpl, 2.2, 0, -3.2, 0, 12.6);
+              placeVenueProp(g, tableTpl, -5.8, 0, 5.4, 0, 2.2);
+              placeVenueProp(g, tableTpl, -1.4, 0, 5.8, 0.5, 2.2);
+              placeVenueProp(g, tableTpl, 3.0, 0, 5.6, -0.3, 2.2);
+              placeVenueProp(g, parasolTpl, -5.8, 0, 5.4, 0, 2.9);
+              placeVenueProp(g, parasolTpl, 3.0, 0, 5.6, 0.5, 2.9);
+              placeVenueProp(g, oliveTpl, -9.2, 0, 9.2, 0, undefined, 2.4);
+              placeVenueProp(g, oliveTpl, 8.8, 0, 8.8, 0.8, undefined, 2.4);
+              placeVenueProp(g, festoonTpl, -1.5, 2.4, 5.5, 0, 8.6);
+              targets.scene.add(g);
+            } else if (venue.kind === 'cafe_beach') {
+              clearVenuePlaceholders(venue);
+              const g = new THREE.Group();
+              g.position.set(venue.cx, venue.groundY, venue.cz);
+              placeVenueProp(g, beachCafeTpl, -3.0, 0, -3.2, Math.PI * 0.5, 10.6);
+              placeVenueProp(g, kioskTpl, 6.2, 0, -2.5, -Math.PI * 0.5, 4.8);
+              placeVenueProp(g, tableTpl, -5.0, 0, 5.6, 0.3, 2.2);
+              placeVenueProp(g, tableTpl, 0.2, 0, 6.0, 0, 2.2);
+              placeVenueProp(g, tableTpl, 5.4, 0, 5.6, -0.4, 2.2);
+              placeVenueProp(g, parasolTpl, -5.0, 0, 5.6, 0, 3.0);
+              placeVenueProp(g, parasolTpl, 0.2, 0, 6.0, 0.3, 3.0);
+              placeVenueProp(g, parasolTpl, 5.4, 0, 5.6, 0.8, 3.0);
+              placeVenueProp(g, oliveTpl, 9.4, 0, 9.0, 0, undefined, 2.5);
+              targets.scene.add(g);
+            }
+          }
+        })
+        .catch(() => {}),
+      'جاري تجهيز المقاهي...'
+    );
+  }
+
+  if (venueSlots.some((v) => v.kind === 'nightclub')) {
+    trackUnit(
+      Promise.all([
+        loadPropGlb('theatre-stage-building-07714c.glb', maxAnisotropy, isMobile),
+        loadPropGlb('discotheque-dance-floor-8c1b5b.glb', maxAnisotropy, isMobile),
+        loadPropGlb('onyx-bar-counter-run-636495.glb', maxAnisotropy, isMobile),
+        loadPropGlb('red-carpet-run-248f06.glb', maxAnisotropy, isMobile),
+        loadPropGlb('velvet-rope-stanchion-0b761a.glb', maxAnisotropy, isMobile),
+        loadPropGlb('neon-sign-pylon-dcc03c.glb', maxAnisotropy, isMobile),
+        loadPropGlb('stage-lighting-truss-run-34a824.glb', maxAnisotropy, isMobile),
+      ])
+        .then(([clubTpl, floorTpl, barTpl, carpetTpl, ropeTpl, pylonTpl, trussTpl]) => {
+          if (isDisposed()) return;
+          const neonClubMat = new THREE.MeshStandardMaterial({
+            color: 0xf0abfc,
+            emissive: 0xd946ef,
+            emissiveIntensity: 1.4,
+            roughness: 0.22,
+            metalness: 0.2,
+          });
+          disposables.push(neonClubMat);
+          targets.nightclubGlowMaterials.push(neonClubMat);
+
+          for (const venue of venueSlots) {
+            if (venue.kind !== 'nightclub') continue;
+            clearVenuePlaceholders(venue);
+            const g = new THREE.Group();
+            g.position.set(venue.cx, venue.groundY, venue.cz);
+
+            placeVenueProp(g, clubTpl, 2.5, 0, -3.5, 0, 14.0);
+            const floor = placeVenueProp(g, floorTpl, -5.2, 0.02, 4.8, 0, 7.2);
+            floor.traverse((obj) => {
+              const m = obj as THREE.Mesh;
+              if (m.isMesh && m.material) {
+                const clonedMat = (m.material as THREE.MeshStandardMaterial).clone();
+                clonedMat.emissive = new THREE.Color(0x9333ea);
+                clonedMat.emissiveIntensity = 0.7;
+                disposables.push(clonedMat);
+                targets.nightclubGlowMaterials.push(clonedMat);
+                m.material = clonedMat;
+              }
+            });
+            placeVenueProp(g, trussTpl, -5.2, 0, 4.8, 0, 7.4);
+            placeVenueProp(g, barTpl, 6.2, 0, 5.2, -Math.PI * 0.5, 4.6);
+            placeVenueProp(g, carpetTpl, 2.5, 0.015, 7.6, Math.PI * 0.5, 5.4);
+            placeVenueProp(g, ropeTpl, 0.8, 0, 7.6, 0, 1.8);
+            placeVenueProp(g, ropeTpl, 4.2, 0, 7.6, 0, 1.8);
+
+            const pylonL = placeVenueProp(g, pylonTpl, -9.6, 0, 9.6, Math.PI * 0.25, undefined, 4.2);
+            const pylonR = placeVenueProp(g, pylonTpl, 9.6, 0, 9.6, -Math.PI * 0.25, undefined, 4.2);
+            [pylonL, pylonR].forEach((p) => {
+              p.traverse((child) => {
+                const mesh = child as THREE.Mesh;
+                if (!mesh.isMesh) return;
+                const box = new THREE.Box3().setFromObject(mesh);
+                if (box.min.y > 1.5) {
+                  mesh.material = neonClubMat;
+                }
+              });
+            });
+
+            targets.scene.add(g);
+          }
+        })
+        .catch(() => {}),
+      'جاري تجهيز الملهى الليلي...'
     );
   }
 

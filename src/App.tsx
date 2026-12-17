@@ -40,6 +40,7 @@ const INITIAL_HUD: GameHudState = {
   nearbyNpc: null,
   activeNpcChat: null,
   followersNames: [],
+  passengersNames: [],
   health: 100,
   maxHealth: 100,
   cash: 500,
@@ -207,7 +208,9 @@ export default function App() {
                     dir="rtl"
                     className="rounded-lg border border-emerald-400/35 bg-[#0c121e]/88 px-2 py-0.5 text-[10px] sm:text-[11px] font-bold text-emerald-300 shadow"
                   >
-                    مرافقون: {hud.followersNames.join(' · ')}
+                    {hud.passengersNames.length > 0
+                      ? `معك في السيارة: ${hud.passengersNames.join(' · ')}`
+                      : `مرافقون: ${hud.followersNames.join(' · ')}`}
                   </div>
                 )}
                 {hud.mission && (

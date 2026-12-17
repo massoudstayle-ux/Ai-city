@@ -25,6 +25,8 @@ interface WorldContextPayload {
   memoryNote?: string;
   nearbyCarSummary?: string;
   followersCount?: number;
+  currentActivity?: string;
+  currentRoutinePlace?: string;
 }
 
 interface NpcVoiceChatRequestBody {
@@ -569,6 +571,8 @@ async function startServer(): Promise<void> {
       typeof ctx.followersCount === 'number' && Number.isFinite(ctx.followersCount)
         ? Math.max(0, Math.round(ctx.followersCount))
         : 0;
+    const currentActivity = clampText(ctx.currentActivity, 140);
+    const currentRoutinePlace = clampText(ctx.currentRoutinePlace, 100);
 
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -603,6 +607,9 @@ async function startServer(): Promise<void> {
       npcSpeakingStyle ? `- Speaking style: ${npcSpeakingStyle}` : '',
       `Your live awareness & inner state:`,
       `- District: ${districtName} | Time: ${timePhase} | Weather: ${weather}`,
+      currentRoutinePlace || currentActivity
+        ? `- Your current routine: ${currentActivity || 'walking the city'} near ${currentRoutinePlace || districtName}`
+        : '',
       nearbyCarSummary ? `- Nearby vehicle you can see: ${nearbyCarSummary}` : '',
       `- Player wanted level: ${wantedLevel}/5 stars | Visible cash: $${cash} | Missions: ${missions} | Stunt jumps: ${stunts} | Followers with player: ${followersCount}`,
       `- Your current mood: ${currentMood} | Trust in player: ${currentTrust}/100 | Current behavior: ${behaviorMode}`,

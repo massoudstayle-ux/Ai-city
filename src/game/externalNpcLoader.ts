@@ -15,7 +15,10 @@ export type NpcRole =
   | 'kid_boy'
   | 'kid_girl'
   | 'elder_man'
-  | 'elder_woman';
+  | 'elder_woman'
+  | 'doctor'
+  | 'chef'
+  | 'dj';
 
 export type NpcAnimState = 'idle' | 'walk' | 'run' | 'drive';
 
@@ -367,6 +370,60 @@ function getRoleConfig(
         },
       };
     }
+
+    case 'doctor':
+      return {
+        baseRig: variant % 2 === 1 ? 'feminine' : 'masculine',
+        heightFactor: 1.0,
+        timeScale: 1.0,
+        walkSpeed: 2.08,
+        wardrobe: {
+          isFeminine: variant % 2 === 1,
+          shirtColor: 0xf8fafc,
+          shirtStrength: 0.94,
+          pantsColor: 0x0f766e,
+          pantsStrength: 0.9,
+          shoeColor: 0xe2e8f0,
+          shoeStrength: 0.85,
+          accessory: 'elder',
+        },
+      };
+
+    case 'chef':
+      return {
+        baseRig: variant % 2 === 1 ? 'feminine' : 'masculine',
+        heightFactor: 0.99,
+        timeScale: 1.02,
+        walkSpeed: 2.02,
+        wardrobe: {
+          isFeminine: variant % 2 === 1,
+          shirtColor: 0xfef3c7,
+          shirtStrength: 0.92,
+          pantsColor: 0x1e293b,
+          pantsStrength: 0.9,
+          shoeColor: 0x111827,
+          shoeStrength: 0.88,
+          accessory: 'none',
+        },
+      };
+
+    case 'dj':
+      return {
+        baseRig: 'masculine',
+        heightFactor: 1.01,
+        timeScale: 1.08,
+        walkSpeed: 2.15,
+        wardrobe: {
+          isFeminine: false,
+          shirtColor: 0x9333ea,
+          shirtStrength: 0.94,
+          pantsColor: 0x0f172a,
+          pantsStrength: 0.92,
+          shoeColor: 0xfacc15,
+          shoeStrength: 0.86,
+          accessory: 'sunglasses',
+        },
+      };
 
     case 'woman':
       return {

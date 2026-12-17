@@ -41,10 +41,39 @@ export interface CircleCollider {
   benchId?: string;
 }
 
+export type CityVenueKind =
+  | 'hospital'
+  | 'police_hq'
+  | 'restaurant'
+  | 'cafe'
+  | 'nightclub'
+  | 'plaza';
+
+export interface CityVenue {
+  id: string;
+  kind: CityVenueKind;
+  nameAr: string;
+  nameEn: string;
+  x: number;
+  z: number;
+  courtyardX: number;
+  courtyardZ: number;
+}
+
 export interface MinimapEntity {
   x: number;
   z: number;
-  type: 'car' | 'police' | 'cash' | 'mission' | 'ramp';
+  type:
+    | 'car'
+    | 'police'
+    | 'cash'
+    | 'mission'
+    | 'ramp'
+    | 'hospital'
+    | 'police_hq'
+    | 'restaurant'
+    | 'cafe'
+    | 'nightclub';
   heading?: number;
 }
 
@@ -105,6 +134,8 @@ export interface NpcChatTarget {
   memoryNote: string;
   nearbyCarSummary: string;
   followersCount: number;
+  currentActivity?: string;
+  currentRoutinePlace?: string;
 }
 
 export interface GameHudState {
@@ -122,6 +153,7 @@ export interface GameHudState {
   nearbyNpc: NpcChatTarget | null;
   activeNpcChat: NpcChatTarget | null;
   followersNames: string[];
+  passengersNames: string[];
   health: number;
   maxHealth: number;
   cash: number;

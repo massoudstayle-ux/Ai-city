@@ -498,6 +498,8 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
               memoryNote: npc.memoryNote,
               nearbyCarSummary: npc.nearbyCarSummary,
               followersCount: npc.followersCount,
+              currentActivity: npc.currentActivity,
+              currentRoutinePlace: npc.currentRoutinePlace,
             },
           }),
         });

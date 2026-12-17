@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BenchSpot, BuildingCollider, CircleCollider, RampCollider } from './types';
+import { BenchSpot, BuildingCollider, CircleCollider, CityVenue, RampCollider } from './types';
 import {
   createAwningStripeTexture,
   createBillboardTexture,
@@ -15,6 +15,8 @@ import {
 import {
   BuildingSlot,
   PlazaSlot,
+  VenueSlot,
+  VenueSlotKind,
   upgradeCityWithExternalAssets,
 } from './externalCityAssets';
 
@@ -30,6 +32,7 @@ export interface CityWorld {
   props: CircleCollider[];
   ramps: RampCollider[];
   benches: BenchSpot[];
+  venues: CityVenue[];
   fountainCenters: Array<{ x: number; z: number }>;
   roadCoords: number[];
   cityBounds: number;
@@ -41,6 +44,7 @@ export interface CityWorld {
   shopWindowMat: THREE.MeshStandardMaterial;
   bulbMat: THREE.MeshStandardMaterial;
   nightGlowMaterials: THREE.MeshStandardMaterial[];
+  nightclubGlowMaterials: THREE.MeshStandardMaterial[];
   signMaterials: THREE.MeshStandardMaterial[];
   assetsReadyPromise: Promise<void>;
   getDistrictName: (x: number, z: number) => string;
@@ -588,6 +592,7 @@ export function buildCityWorld(
   const grassMat = new THREE.MeshStandardMaterial({ color: 0x3b845a, roughness: 0.9 });
   const plazaWalkMat = new THREE.MeshStandardMaterial({ color: 0xc8c2b8, roughness: 0.84 });
   const nightGlowMaterials: THREE.MeshStandardMaterial[] = [];
+  const nightclubGlowMaterials: THREE.MeshStandardMaterial[] = [];
 
   const signMaterials = [
     new THREE.MeshStandardMaterial({ map: createStorefrontSignTexture('CAFE · كافيه', '#111827', '#fbbf24'), emissive: 0xf59e0b, emissiveIntensity: 0.22 }),
@@ -595,6 +600,19 @@ export function buildCityWorld(
     new THREE.MeshStandardMaterial({ map: createStorefrontSignTexture('BAY HOTEL', '#1e293b', '#f8fafc'), emissive: 0xf8fafc, emissiveIntensity: 0.15 }),
     new THREE.MeshStandardMaterial({ map: createStorefrontSignTexture('LUXE AUTO', '#18181b', '#f43f5e'), emissive: 0xe11d48, emissiveIntensity: 0.25 }),
   ];
+
+  const venueSignSpecs: Record<
+    VenueSlotKind,
+    { label: string; bg: string; fg: string; accent: number }
+  > = {
+    hospital: { label: 'HOSPITAL · المستشفى', bg: '#7f1d1d', fg: '#ffffff', accent: 0xef4444 },
+    police_hq: { label: 'POLICE HQ · الشرطة', bg: '#1e3a8a', fg: '#f8fafc', accent: 0x3b82f6 },
+    restaurant: { label: 'BISTRO · مطعم الغروب', bg: '#7c2d12', fg: '#fde68a', accent: 0xf97316 },
+    restaurant_diner: { label: 'DINER · داينر الطريق', bg: '#991b1b', fg: '#fef08a', accent: 0xf59e0b },
+    cafe: { label: 'PALM CAFE · مقهى', bg: '#451a03', fg: '#fcd34d', accent: 0xd97706 },
+    cafe_beach: { label: 'BEACH CAFE · كافيه', bg: '#164e63', fg: '#fef3c7', accent: 0x06b6d4 },
+    nightclub: { label: 'MIRAGE CLUB · ملهى', bg: '#3b0764', fg: '#f0abfc', accent: 0xd946ef },
+  };
 
   const awningMaterials = [
     new THREE.MeshStandardMaterial({ map: createAwningStripeTexture('#dc2626', '#f8fafc'), roughness: 0.82 }),
@@ -618,12 +636,14 @@ export function buildCityWorld(
     }),
   ];
 
-  // 5. Populate City Blocks, Storefronts, Curbs & Props
+  // 5. Populate City Blocks, Venues, Storefronts, Curbs & Props
   const blockCenters = [-100, -60, -20, 20, 60, 100];
   const palmPositions: Array<[number, number, number]> = [];
   const shadeTreePositions: Array<[number, number, number]> = [];
   const buildingSlots: BuildingSlot[] = [];
   const plazaSlots: PlazaSlot[] = [];
+  const venueSlots: VenueSlot[] = [];
+  const venues: CityVenue[] = [];
   const fountainCenters: Array<{ x: number; z: number }> = [];
   const proceduralShadeMeshes: THREE.Object3D[] = [];
   const proceduralBenchMeshes: THREE.Object3D[] = [];
@@ -631,6 +651,139 @@ export function buildCityWorld(
   const hydrantPositions: Array<[number, number]> = [];
   const benchSpots: BenchSpot[] = [];
   const busStopPositions: Array<[number, number, number]> = [];
+
+  const VENUE_BLOCK_MAP = new Map<
+    string,
+    {
+      id: string;
+      kind: CityVenue['kind'];
+      slotKind: VenueSlotKind;
+      nameAr: string;
+      nameEn: string;
+      courtyardX: number;
+      courtyardZ: number;
+      placeholderColor: number;
+      placeholderH: number;
+      colliders: Array<{ minX: number; maxX: number; minZ: number; maxZ: number; h: number }>;
+      circleProps?: Array<{ x: number; z: number; r: number }>;
+    }
+  >([
+    [
+      '-20,20',
+      {
+        id: 'hospital-main',
+        kind: 'hospital',
+        slotKind: 'hospital',
+        nameAr: 'المستشفى العام',
+        nameEn: 'Midan Hospital',
+        courtyardX: -20.5,
+        courtyardZ: 27.6,
+        placeholderColor: 0xf1f5f9,
+        placeholderH: 13.5,
+        colliders: [{ minX: -30.8, maxX: -10.8, minZ: 10.2, maxZ: 22.4, h: 13.5 }],
+        circleProps: [{ x: -12.8, z: 26.2, r: 1.9 }],
+      },
+    ],
+    [
+      '20,-20',
+      {
+        id: 'police-hq',
+        kind: 'police_hq',
+        slotKind: 'police_hq',
+        nameAr: 'مركز الشرطة',
+        nameEn: 'Police HQ',
+        courtyardX: 25.0,
+        courtyardZ: -12.5,
+        placeholderColor: 0x1e3a8a,
+        placeholderH: 11.5,
+        colliders: [{ minX: 14.8, maxX: 29.6, minZ: -30.4, maxZ: -18.0, h: 11.5 }],
+        circleProps: [
+          { x: 12.2, z: -12.6, r: 1.6 },
+          { x: 18.5, z: -12.2, r: 1.8 },
+        ],
+      },
+    ],
+    [
+      '-20,60',
+      {
+        id: 'restaurant-main',
+        kind: 'restaurant',
+        slotKind: 'restaurant',
+        nameAr: 'مطعم الغروب',
+        nameEn: 'Sunset Bistro',
+        courtyardX: -24.5,
+        courtyardZ: 67.0,
+        placeholderColor: 0xc2410c,
+        placeholderH: 6.8,
+        colliders: [
+          { minX: -29.2, maxX: -15.6, minZ: 50.6, maxZ: 62.6, h: 6.8 },
+          { minX: -18.2, maxX: -10.8, minZ: 62.6, maxZ: 69.0, h: 3.4 },
+        ],
+      },
+    ],
+    [
+      '60,-20',
+      {
+        id: 'restaurant-diner',
+        kind: 'restaurant',
+        slotKind: 'restaurant_diner',
+        nameAr: 'داينر الطريق',
+        nameEn: 'Route Diner',
+        courtyardX: 64.0,
+        courtyardZ: -12.5,
+        placeholderColor: 0xb91c1c,
+        placeholderH: 5.5,
+        colliders: [{ minX: 55.8, maxX: 69.2, minZ: -29.6, maxZ: -17.8, h: 5.5 }],
+        circleProps: [{ x: 53.6, z: -13.8, r: 2.0 }],
+      },
+    ],
+    [
+      '20,60',
+      {
+        id: 'cafe-main',
+        kind: 'cafe',
+        slotKind: 'cafe',
+        nameAr: 'مقهى النخيل',
+        nameEn: 'Palm Cafe',
+        courtyardX: 16.5,
+        courtyardZ: 66.8,
+        placeholderColor: 0x78350f,
+        placeholderH: 6.2,
+        colliders: [{ minX: 15.8, maxX: 28.6, minZ: 50.4, maxZ: 62.0, h: 6.2 }],
+      },
+    ],
+    [
+      '-60,20',
+      {
+        id: 'cafe-beach',
+        kind: 'cafe',
+        slotKind: 'cafe_beach',
+        nameAr: 'كافيه الشاطئ',
+        nameEn: 'Beach Cafe',
+        courtyardX: -59.5,
+        courtyardZ: 27.0,
+        placeholderColor: 0x0e7490,
+        placeholderH: 4.8,
+        colliders: [{ minX: -68.4, maxX: -57.6, minZ: 11.4, maxZ: 21.8, h: 4.8 }],
+        circleProps: [{ x: -53.8, z: 17.5, r: 2.1 }],
+      },
+    ],
+    [
+      '60,20',
+      {
+        id: 'nightclub-mirage',
+        kind: 'nightclub',
+        slotKind: 'nightclub',
+        nameAr: 'ملهي ميراج الليلي',
+        nameEn: 'Club Mirage',
+        courtyardX: 55.2,
+        courtyardZ: 25.0,
+        placeholderColor: 0x581c87,
+        placeholderH: 9.5,
+        colliders: [{ minX: 55.5, maxX: 69.6, minZ: 9.6, maxZ: 22.2, h: 9.5 }],
+      },
+    ],
+  ]);
 
   let seed = 4219;
   const rand = () => {
@@ -758,6 +911,146 @@ export function buildCityWorld(
           { id: `plaza-${bx}-${bz}-w`, x: bx - 6.6, y: 0.215, z: bz, heading: Math.PI / 2, seatY: 0.425 },
           { id: `plaza-${bx}-${bz}-e`, x: bx + 6.6, y: 0.215, z: bz, heading: -Math.PI / 2, seatY: 0.425 }
         );
+
+        venues.push({
+          id: variant === 'fountain' ? 'plaza-fountain' : 'plaza-gazebo',
+          kind: 'plaza',
+          nameAr: variant === 'fountain' ? 'ساحة النافورة' : 'حديقة الشرق',
+          nameEn: variant === 'fountain' ? 'Central Plaza' : 'Palm Gazebo',
+          x: bx,
+          z: bz,
+          courtyardX: bx,
+          courtyardZ: bz + 8.5,
+        });
+        continue;
+      }
+
+      // Dedicated City Service & Lifestyle Venue Blocks (Hospital, Police HQ, Restaurants, Cafes, Nightclub)
+      const venueDef = VENUE_BLOCK_MAP.get(`${bx},${bz}`);
+      if (venueDef) {
+        // Paved forecourt deck
+        const deck = new THREE.Mesh(
+          new THREE.BoxGeometry(blockInner - 2.4, 0.03, blockInner - 2.4),
+          plazaWalkMat
+        );
+        deck.position.set(bx, 0.16, bz);
+        deck.receiveShadow = true;
+        scene.add(deck);
+
+        const proceduralMeshes: THREE.Object3D[] = [];
+        const primaryCol = venueDef.colliders[0];
+        const pw = primaryCol.maxX - primaryCol.minX;
+        const pd = primaryCol.maxZ - primaryCol.minZ;
+        const pcx = (primaryCol.minX + primaryCol.maxX) * 0.5;
+        const pcz = (primaryCol.minZ + primaryCol.maxZ) * 0.5;
+
+        const fallbackMesh = new THREE.Mesh(
+          new THREE.BoxGeometry(pw * 0.92, venueDef.placeholderH, pd * 0.92),
+          new THREE.MeshStandardMaterial({
+            color: venueDef.placeholderColor,
+            roughness: 0.52,
+            metalness: 0.15,
+          })
+        );
+        fallbackMesh.position.set(pcx, 0.16 + venueDef.placeholderH * 0.5, pcz);
+        fallbackMesh.castShadow = !isMobile;
+        fallbackMesh.receiveShadow = true;
+        scene.add(fallbackMesh);
+        proceduralMeshes.push(fallbackMesh);
+
+        // Bilingual illuminated monument sign at the accessible front corner of the venue block
+        const signSpec = venueSignSpecs[venueDef.slotKind];
+        const signPostX = bx + 11.4;
+        const signPostZ = bz + 11.4;
+        const signPostGroup = new THREE.Group();
+        signPostGroup.position.set(signPostX, 0.16, signPostZ);
+        signPostGroup.rotation.y = Math.PI * 0.25;
+
+        const totemBase = new THREE.Mesh(
+          new THREE.BoxGeometry(2.6, 2.5, 0.42),
+          podiumWallMat
+        );
+        totemBase.position.y = 1.25;
+        const signMat = new THREE.MeshStandardMaterial({
+          map: createStorefrontSignTexture(signSpec.label, signSpec.bg, signSpec.fg),
+          emissive: signSpec.accent,
+          emissiveIntensity: 0.32,
+          roughness: 0.28,
+        });
+        signMaterials.push(signMat);
+        if (venueDef.kind === 'nightclub') {
+          nightclubGlowMaterials.push(signMat);
+        }
+        const signFace = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.85, 0.46), signMat);
+        signFace.position.y = 2.0;
+        signPostGroup.add(totemBase, signFace);
+
+        if (venueDef.kind === 'hospital') {
+          const crossMat = new THREE.MeshStandardMaterial({
+            color: 0xef4444,
+            emissive: 0xef4444,
+            emissiveIntensity: 0.9,
+          });
+          nightGlowMaterials.push(crossMat);
+          const ch = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.28, 0.48), crossMat);
+          ch.position.y = 0.85;
+          const cv = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.9, 0.48), crossMat);
+          cv.position.y = 0.85;
+          signPostGroup.add(ch, cv);
+        } else if (venueDef.kind === 'police_hq') {
+          const redLamp = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 0.2, 0.36),
+            new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 1.1 })
+          );
+          redLamp.position.set(-0.6, 2.6, 0);
+          const blueLamp = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 0.2, 0.36),
+            new THREE.MeshStandardMaterial({ color: 0x3b82f6, emissive: 0x3b82f6, emissiveIntensity: 1.1 })
+          );
+          blueLamp.position.set(0.6, 2.6, 0);
+          signPostGroup.add(redLamp, blueLamp);
+        }
+
+        scene.add(signPostGroup);
+        props.push({ x: signPostX, z: signPostZ, radius: 1.45, kind: 'pole' });
+
+        for (const col of venueDef.colliders) {
+          buildings.push({
+            minX: col.minX,
+            maxX: col.maxX,
+            minZ: col.minZ,
+            maxZ: col.maxZ,
+            height: col.h,
+            color: '#475569',
+          });
+        }
+        if (venueDef.circleProps) {
+          for (const cp of venueDef.circleProps) {
+            props.push({ x: cp.x, z: cp.z, radius: cp.r, kind: 'pole' });
+          }
+        }
+
+        venueSlots.push({
+          id: venueDef.id,
+          kind: venueDef.slotKind,
+          cx: bx,
+          cz: bz,
+          groundY: 0.175,
+          proceduralMeshes,
+        });
+
+        venues.push({
+          id: venueDef.id,
+          kind: venueDef.kind,
+          nameAr: venueDef.nameAr,
+          nameEn: venueDef.nameEn,
+          x: bx,
+          z: bz,
+          courtyardX: venueDef.courtyardX,
+          courtyardZ: venueDef.courtyardZ,
+        });
+
+        palmPositions.push([bx - 12.2, bz + 12.2, 0.94]);
         continue;
       }
 
@@ -1365,12 +1658,14 @@ export function buildCityWorld(
       plazaWalkMat,
       buildingSlots,
       plazaSlots,
+      venueSlots,
       benchSpots,
       proceduralBenchMeshes,
       shadeTreePositions,
       proceduralShadeMeshes,
       podiumWallMat,
       nightGlowMaterials,
+      nightclubGlowMaterials,
     },
     maxAnisotropy,
     () => worldDisposed,
@@ -1386,6 +1681,7 @@ export function buildCityWorld(
     props,
     ramps,
     benches: benchSpots,
+    venues,
     fountainCenters,
     roadCoords,
     cityBounds: islandHalf - 2.5,
@@ -1397,6 +1693,7 @@ export function buildCityWorld(
     shopWindowMat,
     bulbMat,
     nightGlowMaterials,
+    nightclubGlowMaterials,
     signMaterials,
     assetsReadyPromise: externalCity.readyPromise,
     getDistrictName,

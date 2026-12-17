@@ -31,7 +31,7 @@ import {
   setExternalNpcAnimState,
   spawnExternalNpcInstance,
 } from './externalNpcLoader';
-import { NpcPersona, createNpcPersona } from './npcPersonas';
+import { NpcPersona, createNpcPersona, getRoutineSlotForPhase } from './npcPersonas';
 import { createContactShadowTexture } from './textures';
 import {
   upgradeVehicleWithExternalGlb,
@@ -85,6 +85,7 @@ interface VehicleActor {
 }
 
 interface PedActor {
+  index: number;
   rig: CharacterRig;
   externalNpc?: ExternalNpcInstance;
   persona: NpcPersona;
@@ -110,6 +111,19 @@ interface PedActor {
   nextPauseCountdown: number;
   glanceTimer: number;
   fleeAngle: number;
+  routinePhase: 'day' | 'sunset' | 'night' | '';
+  routineVenueId: string;
+  routineVenueLabel: string;
+  routineTargetX: number;
+  routineTargetZ: number;
+  routineStage: 'travel' | 'dwell';
+  routineDwellTimer: number;
+  routineActivityAr: string;
+  routineActivityEn: string;
+  ridingVehicle: VehicleActor | null;
+  ridingState: 'none' | 'boarding' | 'seated';
+  boardingTimer: number;
+  seatIndex: number;
 }
 
 interface CollectibleActor {
@@ -780,6 +794,12 @@ export class GameEngine {
               this.positionDriverMount(this.playerDriverMount, rig);
             }
           }
+          for (const ped of this.peds) {
+            if (ped.ridingVehicle === actor && ped.ridingState === 'seated') {
+              this.positionPassengerMount(ped.rig.group, rig, ped.seatIndex);
+              ped.rig.group.visible = hasTransparentCabin;
+            }
+          }
         })
         .catch(() => {
           // Keep detailed procedural vehicle fallback if offline
@@ -814,22 +834,30 @@ export class GameEngine {
       'man',
       'kid_boy',
       'elder_man',
+      'doctor',
+      'chef',
+      'dj',
     ];
 
     const spots: Array<[number, number, 'x' | 'z', 1 | -1]> = [
       [-7.2, 10, 'z', 1],
-      [7.2, -25, 'z', -1],
+      [24.5, -12.2, 'x', -1],
       [-32.8, 35, 'z', 1],
-      [47.2, -40, 'z', -1],
+      [16.8, 66.5, 'x', 1],
       [15, 7.2, 'x', 1],
-      [-45, -7.2, 'x', -1],
-      [60, 47.2, 'x', 1],
-      [-60, -47.2, 'x', -1],
-      [7.2, 65, 'z', -1],
-      [-87.2, 20, 'z', 1],
-      [87.2, -20, 'z', -1],
-      [-15, 87.2, 'x', 1],
+      [-59.2, 27.2, 'x', -1],
+      [20.4, 28.2, 'x', 1],
+      [-7.2, -32.8, 'z', -1],
+      [-23.8, 66.8, 'x', -1],
+      [-72.8, 20, 'z', 1],
+      [63.5, -12.4, 'x', -1],
+      [-20.2, -12.2, 'x', 1],
+      [-20.5, 27.8, 'z', 1],
+      [-24.8, 67.2, 'x', 1],
+      [55.2, 25.4, 'z', -1],
     ];
+
+    const initialPhase = this.getEffectivePhase();
 
     spots.forEach(([x, z, axis, dir], i) => {
       const rig = createCharacterModel(
@@ -844,6 +872,7 @@ export class GameEngine {
 
       const role = roles[i % roles.length];
       const pedActor: PedActor = {
+        index: i,
         rig,
         persona: createNpcPersona(role, i),
         x,
@@ -868,7 +897,21 @@ export class GameEngine {
         nextPauseCountdown: 7 + (i % 7) * 2.2,
         glanceTimer: 0,
         fleeAngle: 0,
+        routinePhase: '',
+        routineVenueId: '',
+        routineVenueLabel: '',
+        routineTargetX: x,
+        routineTargetZ: z,
+        routineStage: 'travel',
+        routineDwellTimer: 20,
+        routineActivityAr: '',
+        routineActivityEn: '',
+        ridingVehicle: null,
+        ridingState: 'none',
+        boardingTimer: 0,
+        seatIndex: 0,
       };
+      this.assignPedRoutine(pedActor, initialPhase);
       this.peds.push(pedActor);
 
       const pedPromise = spawnExternalNpcInstance(role, maxAnisotropy, {
@@ -887,6 +930,9 @@ export class GameEngine {
           rig.leftLeg.visible = false;
           rig.rightLeg.visible = false;
           rig.group.add(inst.root);
+          if (pedActor.ridingState === 'seated') {
+            setExternalNpcAnimState(inst, 'drive', 0.016);
+          }
         })
         .catch(() => {
           // Keep procedural fallback NPC if offline
@@ -895,6 +941,34 @@ export class GameEngine {
     });
 
     return promises;
+  }
+
+  private assignPedRoutine(ped: PedActor, phase: 'day' | 'sunset' | 'night'): void {
+    const slot = getRoutineSlotForPhase(ped.persona, phase);
+    const venue =
+      (slot.venueId
+        ? this.world.venues.find((v) => v.id === slot.venueId)
+        : this.world.venues.find((v) => v.kind === slot.venueKind)) ??
+      this.world.venues[0];
+    const spreadAng = ped.index * 1.47;
+    const spreadR = 1.1 + (ped.index % 3) * 0.55;
+    const targetX = venue
+      ? venue.courtyardX + Math.cos(spreadAng) * spreadR
+      : ped.x;
+    const targetZ = venue
+      ? venue.courtyardZ + Math.sin(spreadAng) * spreadR
+      : ped.z;
+
+    ped.routinePhase = phase;
+    ped.routineVenueId = venue ? venue.id : (slot.venueId ?? '');
+    ped.routineVenueLabel = venue ? `${venue.nameAr} (${venue.nameEn})` : 'وسط المدينة (Downtown)';
+    ped.routineTargetX = targetX;
+    ped.routineTargetZ = targetZ;
+    ped.routineStage =
+      Math.hypot(targetX - ped.x, targetZ - ped.z) < 3.2 ? 'dwell' : 'travel';
+    ped.routineDwellTimer = slot.dwellSeconds;
+    ped.routineActivityAr = slot.activityAr;
+    ped.routineActivityEn = slot.activityEn;
   }
 
   private spawnCollectibles(): void {
@@ -908,7 +982,7 @@ export class GameEngine {
       { x: -120, z: -120, type: 'cash', value: 500 },
       { x: 120, z: 120, type: 'cash', value: 500 },
       { x: 0, z: 40, type: 'health', value: 45 },
-      { x: -40, z: -40, type: 'health', value: 45 },
+      { x: -20.5, z: 28.2, type: 'health', value: 65 },
       { x: 80, z: 40, type: 'health', value: 45 },
     ];
 
@@ -929,15 +1003,18 @@ export class GameEngine {
 
   private spawnNextMission(): void {
     const missionSpots = [
+      { x: 55.2, z: 32, title: 'سهرة ملهى ميراج الليلي', reward: 850 },
+      { x: -24.5, z: 74, title: 'توصيل طلب مطعم الغروب', reward: 720 },
+      { x: 16.5, z: 74, title: 'لقاء مقهى النخيل', reward: 700 },
+      { x: -20.5, z: 34, title: 'طوارئ المستشفى العام', reward: 780 },
+      { x: 25, z: -5, title: 'دعم مركز الشرطة', reward: 820 },
       { x: 80, z: 80, title: 'توصيل سريع · الميناء', reward: 750 },
       { x: -80, z: -80, title: 'سباق حي النخيل', reward: 800 },
       { x: 120, z: -40, title: 'نقطة الكورنيش الشرقية', reward: 900 },
       { x: -120, z: 40, title: 'مهمة الساحل الغربي', reward: 850 },
-      { x: 0, z: -120, title: 'تحدي البوابة الشمالية', reward: 950 },
-      { x: 40, z: -80, title: 'صفقة وسط المدينة', reward: 700 },
     ];
 
-    // Pick a spot at least 60m away from player
+    // Pick a spot at least 55m away from player
     const candidates = missionSpots.filter(
       (s) => Math.hypot(s.x - this.playerX, s.z - this.playerZ) > 55
     );
@@ -1139,6 +1216,9 @@ export class GameEngine {
 
     switch (payload.action) {
       case 'flee': {
+        if (ped.ridingVehicle) {
+          this.dismountCompanionFromVehicle(ped, ped.ridingVehicle);
+        }
         if (isPolice) {
           ped.mood = 'angry';
           ped.behaviorMode = 'patrol';
@@ -1166,7 +1246,11 @@ export class GameEngine {
           (p) => p !== ped && p.behaviorMode === 'follow'
         );
         if (currentFollowers.length >= 3) {
-          currentFollowers[0].behaviorMode = 'patrol';
+          const dropped = currentFollowers[0];
+          dropped.behaviorMode = 'patrol';
+          if (dropped.ridingVehicle) {
+            this.dismountCompanionFromVehicle(dropped, dropped.ridingVehicle);
+          }
         }
         ped.behaviorMode = 'follow';
         ped.scaredTimer = 0;
@@ -1176,6 +1260,9 @@ export class GameEngine {
       }
 
       case 'stop_following': {
+        if (ped.ridingVehicle) {
+          this.dismountCompanionFromVehicle(ped, ped.ridingVehicle);
+        }
         if (ped.behaviorMode === 'follow') {
           ped.behaviorMode = 'patrol';
           this.showToast(`توقف ${ped.persona.name} عن مرافقتك`);
@@ -1191,6 +1278,9 @@ export class GameEngine {
       }
 
       case 'warn_police': {
+        if (ped.ridingVehicle) {
+          this.dismountCompanionFromVehicle(ped, ped.ridingVehicle);
+        }
         ped.mood = 'angry';
         if (ped.behaviorMode === 'follow') {
           ped.behaviorMode = 'patrol';
@@ -1664,13 +1754,133 @@ export class GameEngine {
       memoryNote: ped.memoryNote,
       nearbyCarSummary: nearestCarSummary,
       followersCount,
+      currentActivity: ped.routineActivityEn || ped.routineActivityAr,
+      currentRoutinePlace: ped.routineVenueLabel,
     };
+  }
+
+  private getPassengerDoorWorldPos(v: VehicleActor, seatIndex: number): { x: number; z: number } {
+    const localX = seatIndex === 2 ? 1.75 : -1.75;
+    const localZ = seatIndex === 0 ? 0.15 : -0.55;
+    const cos = Math.cos(v.heading);
+    const sin = Math.sin(v.heading);
+    return {
+      x: v.x + localX * cos + localZ * sin,
+      z: v.z - localX * sin + localZ * cos,
+    };
+  }
+
+  private setPedGroundShadowVisible(ped: PedActor, visible: boolean): void {
+    const first = ped.rig.group.children[0];
+    if (first && (first as THREE.Mesh).isMesh) {
+      first.visible = visible;
+    }
+  }
+
+  private positionPassengerMount(
+    pedGroup: THREE.Group,
+    rig: VehicleRig,
+    seatIndex: number
+  ): void {
+    const roofY = rig.driverSeatPos.y + rig.cabinHeadroom;
+    const seatScale = THREE.MathUtils.clamp((roofY - 0.23) / 1.54, 0.56, 0.74);
+    const maxHeadTopY = roofY - 0.23;
+    const mountY = maxHeadTopY - 1.82 * seatScale;
+
+    let seatX = -rig.driverSeatPos.x;
+    let seatZ = rig.driverSeatPos.z - 0.04;
+    if (seatIndex === 1) {
+      seatX = -rig.driverSeatPos.x * 0.92;
+      seatZ = rig.driverSeatPos.z - 0.68;
+    } else if (seatIndex === 2) {
+      seatX = rig.driverSeatPos.x * 0.92;
+      seatZ = rig.driverSeatPos.z - 0.68;
+    }
+
+    pedGroup.position.set(seatX, mountY, seatZ);
+    pedGroup.rotation.set(0, 0, 0);
+    pedGroup.scale.setScalar(seatScale);
+  }
+
+  private seatCompanionInVehicle(ped: PedActor, v: VehicleActor): void {
+    ped.ridingVehicle = v;
+    ped.ridingState = 'seated';
+    ped.boardingTimer = 0;
+    ped.inConversation = false;
+    ped.pauseTimer = 0;
+    ped.rig.group.userData.keepDriverMount = true;
+    this.setPedGroundShadowVisible(ped, false);
+
+    if (ped.rig.group.parent !== v.rig.group) {
+      ped.rig.group.parent?.remove(ped.rig.group);
+      v.rig.group.add(ped.rig.group);
+    }
+    this.positionPassengerMount(ped.rig.group, v.rig, ped.seatIndex);
+    ped.rig.group.visible = v.hasTransparentCabin;
+
+    if (ped.externalNpc) {
+      setExternalNpcAnimState(ped.externalNpc, 'drive', 0.016);
+    } else {
+      ped.rig.leftLeg.rotation.x = -Math.PI * 0.46;
+      ped.rig.rightLeg.rotation.x = -Math.PI * 0.46;
+      ped.rig.leftArm.rotation.x = -0.52;
+      ped.rig.rightArm.rotation.x = -0.52;
+    }
+
+    ped.x = v.x;
+    ped.y = v.y;
+    ped.z = v.z;
+    ped.heading = v.heading;
+  }
+
+  private dismountCompanionFromVehicle(ped: PedActor, v: VehicleActor): void {
+    const localSideX = ped.seatIndex === 2 ? 2.25 : -2.25;
+    const localSideZ = ped.seatIndex === 0 ? 0.1 : -0.65;
+    const cos = Math.cos(v.heading);
+    const sin = Math.sin(v.heading);
+    const rawX = v.x + localSideX * cos + localSideZ * sin;
+    const rawZ = v.z - localSideX * sin + localSideZ * cos;
+    const safePos = this.resolveCircleCollisions(rawX, rawZ, 0.36);
+
+    ped.ridingVehicle = null;
+    ped.ridingState = 'none';
+    ped.boardingTimer = 0;
+    delete ped.rig.group.userData.keepDriverMount;
+
+    if (ped.rig.group.parent !== this.scene) {
+      ped.rig.group.parent?.remove(ped.rig.group);
+      this.scene.add(ped.rig.group);
+    }
+
+    ped.x = safePos.x;
+    ped.z = safePos.z;
+    ped.y = this.getGroundHeight(ped.x, ped.z);
+    ped.heading = v.heading;
+    ped.rig.group.scale.setScalar(1);
+    ped.rig.group.rotation.set(0, ped.heading, 0);
+    ped.rig.group.position.set(ped.x, ped.y, ped.z);
+    this.setPedGroundShadowVisible(ped, true);
+    ped.rig.group.visible = true;
+
+    ped.rig.leftLeg.rotation.x = 0;
+    ped.rig.rightLeg.rotation.x = 0;
+    ped.rig.leftArm.rotation.x = 0;
+    ped.rig.rightArm.rotation.x = 0;
+    if (ped.externalNpc) {
+      setExternalNpcAnimState(ped.externalNpc, 'idle', 0.016);
+    }
   }
 
   private handleEnterOrExitVehicle(): void {
     if (this.activeVehicle) {
-      // Exit vehicle beside left door
+      // Exit vehicle beside left door + dismount any riding companions cleanly
       const v = this.activeVehicle;
+      for (const ped of this.peds) {
+        if (ped.ridingVehicle === v) {
+          this.dismountCompanionFromVehicle(ped, v);
+        }
+      }
+
       const sideX = Math.cos(v.heading) * -2.2;
       const sideZ = -Math.sin(v.heading) * -2.2;
       const exitPos = this.resolveCircleCollisions(v.x + sideX, v.z + sideZ, 0.45);
@@ -1707,8 +1917,26 @@ export class GameEngine {
 
       this.playerHero.group.visible = false;
       this.sound.playDoor();
+
+      // Call accompanying followers to sprint over and board the vehicle!
+      const companions = this.peds.filter(
+        (p) =>
+          p.behaviorMode === 'follow' &&
+          p.knockTimer <= 0 &&
+          !p.inConversation &&
+          Math.hypot(p.x - nearest.x, p.z - nearest.z) < 42
+      );
+      companions.slice(0, 3).forEach((comp, seatIdx) => {
+        comp.ridingVehicle = nearest;
+        comp.ridingState = 'boarding';
+        comp.boardingTimer = 0;
+        comp.seatIndex = seatIdx;
+      });
+
       if (nearest.isPolice) {
         this.raiseWanted(1, 'استوليت على سيارة شرطة!');
+      } else if (companions.length > 0) {
+        this.showToast(`ركبت ${VEHICLE_LABELS[nearest.kind]} — ${companions[0].persona.name} يركب معك!`);
       } else {
         this.showToast(`ركبت ${VEHICLE_LABELS[nearest.kind]}`);
       }
@@ -2194,10 +2422,40 @@ export class GameEngine {
     }
   }
 
+  private getRoutineWaypoint(
+    x: number,
+    z: number,
+    targetX: number,
+    targetZ: number
+  ): { wx: number; wz: number } {
+    const dx = targetX - x;
+    const dz = targetZ - z;
+    if (Math.hypot(dx, dz) < 15) {
+      return { wx: targetX, wz: targetZ };
+    }
+    const nearRoadX = Math.round(x / 40) * 40;
+    const laneX = nearRoadX + (x >= nearRoadX ? 7.0 : -7.0);
+    const targetRoadZ = Math.round(targetZ / 40) * 40;
+    const laneZ = targetRoadZ + (targetZ >= targetRoadZ ? 7.0 : -7.0);
+
+    if (Math.abs(z - laneZ) > 3.5 && Math.abs(x - laneX) > 2.2) {
+      return { wx: laneX, wz: z };
+    }
+    if (Math.abs(z - laneZ) > 2.8) {
+      return { wx: laneX, wz: laneZ };
+    }
+    if (Math.abs(x - targetX) > 5.0) {
+      return { wx: targetX, wz: laneZ };
+    }
+    return { wx: targetX, wz: targetZ };
+  }
+
   private updatePedestrians(dt: number): void {
     const pedCount = this.peds.length;
     const followerList = this.peds.filter((p) => p.behaviorMode === 'follow');
     const followerAngles = [-0.72, 0.72, Math.PI];
+    const currentPhase = this.getEffectivePhase();
+    const elapsedTime = this.clock.elapsedTime;
 
     for (let i = 0; i < pedCount; i++) {
       const ped = this.peds[i];
@@ -2213,6 +2471,62 @@ export class GameEngine {
       }
       if (ped.glanceTimer > 0) {
         ped.glanceTimer = Math.max(0, ped.glanceTimer - dt);
+      }
+
+      // 1. Companion Seated Inside Player's Vehicle
+      if (ped.ridingState === 'seated' && ped.ridingVehicle) {
+        const rv = ped.ridingVehicle;
+        if (rv !== this.activeVehicle || ped.behaviorMode !== 'follow') {
+          this.dismountCompanionFromVehicle(ped, rv);
+        } else {
+          ped.x = rv.x;
+          ped.y = rv.y;
+          ped.z = rv.z;
+          ped.heading = rv.heading;
+          ped.rig.group.visible = rv.hasTransparentCabin;
+          if (ped.externalNpc && rv.hasTransparentCabin) {
+            setExternalNpcAnimState(ped.externalNpc, 'drive', dt);
+          }
+          continue;
+        }
+      }
+
+      // 2. Companion Sprinting to Board Player's Vehicle
+      if (ped.ridingState === 'boarding' && ped.ridingVehicle) {
+        const rv = ped.ridingVehicle;
+        if (rv !== this.activeVehicle || ped.behaviorMode !== 'follow') {
+          ped.ridingVehicle = null;
+          ped.ridingState = 'none';
+          ped.boardingTimer = 0;
+        } else {
+          ped.boardingTimer += dt;
+          const door = this.getPassengerDoorWorldPos(rv, ped.seatIndex);
+          const dxDoor = door.x - ped.x;
+          const dzDoor = door.z - ped.z;
+          const distDoor = Math.hypot(dxDoor, dzDoor);
+
+          if (distDoor < 1.65 || ped.boardingTimer > 2.2 || Math.abs(rv.speed) > 8.5) {
+            this.seatCompanionInVehicle(ped, rv);
+            this.sound.playDoor();
+            this.showToast(`ركب ${ped.persona.name} معك في السيارة!`);
+            continue;
+          }
+
+          const sprintSpd = 8.4;
+          const step = Math.min(distDoor, sprintSpd * dt);
+          ped.x += (dxDoor / distDoor) * step;
+          ped.z += (dzDoor / distDoor) * step;
+          ped.y = this.getGroundHeight(ped.x, ped.z);
+          const targetH = Math.atan2(dxDoor, dzDoor);
+          ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-12 * dt));
+          ped.rig.group.visible = true;
+          ped.rig.group.position.set(ped.x, ped.y, ped.z);
+          ped.rig.group.rotation.y = ped.heading;
+          if (ped.externalNpc) {
+            setExternalNpcAnimState(ped.externalNpc, 'run', dt);
+          }
+          continue;
+        }
       }
 
       if (ped.inConversation) {
@@ -2243,13 +2557,20 @@ export class GameEngine {
 
       ped.rig.group.rotation.x = 0;
 
+      // Sync daily routine slot when time-of-day transitions
+      if (ped.routinePhase !== currentPhase && ped.behaviorMode === 'patrol') {
+        this.assignPedRoutine(ped, currentPhase);
+      }
+
       const distToPlayer = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
       ped.rig.group.visible = distToPlayer < 105;
 
-      const isWantedNearby = this.wantedLevel > 0 && distToPlayer < 14 && !ped.persona.role.startsWith('police');
+      const isWantedNearby =
+        this.wantedLevel > 0 && distToPlayer < 14 && !ped.persona.role.startsWith('police');
       const isFleeing = ped.scaredTimer > 0 || ped.behaviorMode === 'flee' || isWantedNearby;
       const baseWalk = ped.externalNpc?.walkSpeed ?? 2.05;
-      const rainBoost = this.rainIntensity > 0.35 && !ped.persona.role.startsWith('police') ? 1.25 : 1.0;
+      const rainBoost =
+        this.rainIntensity > 0.35 && !ped.persona.role.startsWith('police') ? 1.25 : 1.0;
 
       let animState: NpcAnimState = 'walk';
       let bobY = 0;
@@ -2260,17 +2581,27 @@ export class GameEngine {
         if (ped.behaviorMode !== 'flee') {
           ped.fleeAngle = awayAngle;
         } else {
-          ped.fleeAngle += shortestAngleDiff(ped.fleeAngle, awayAngle) * (1 - Math.exp(-2.5 * dt));
+          ped.fleeAngle +=
+            shortestAngleDiff(ped.fleeAngle, awayAngle) * (1 - Math.exp(-2.5 * dt));
         }
         const fleeSpeed = Math.max(4.4, baseWalk * 2.25);
         ped.x += Math.sin(ped.fleeAngle) * fleeSpeed * dt;
         ped.z += Math.cos(ped.fleeAngle) * fleeSpeed * dt;
-        ped.heading += shortestAngleDiff(ped.heading, ped.fleeAngle) * (1 - Math.exp(-10 * dt));
+        ped.heading +=
+          shortestAngleDiff(ped.heading, ped.fleeAngle) * (1 - Math.exp(-10 * dt));
         animState = 'run';
       } else if (ped.behaviorMode === 'follow') {
-        if (this.activeVehicle && distToPlayer > 68) {
+        if (this.activeVehicle && distToPlayer > 78) {
           ped.behaviorMode = 'patrol';
           this.showToast(`توقف ${ped.persona.name} لأنك ابتعدت بالسيارة`);
+        } else if (this.activeVehicle && distToPlayer < 38) {
+          // Player entered a vehicle (or stopped close by): sprint & board!
+          ped.ridingVehicle = this.activeVehicle;
+          ped.ridingState = 'boarding';
+          ped.boardingTimer = 0;
+          const activeSeats = this.peds.filter((p) => p.ridingVehicle === this.activeVehicle && p !== ped).length;
+          ped.seatIndex = Math.min(2, activeSeats);
+          animState = 'run';
         } else {
           const slotIdx = Math.max(0, followerList.indexOf(ped));
           const angleRel = followerAngles[slotIdx % followerAngles.length];
@@ -2283,7 +2614,9 @@ export class GameEngine {
 
           if (distSlot > 1.05 && distToPlayer > 1.65) {
             const shouldSprint = distSlot > 5.2 || this.input.sprint;
-            const followSpeed = shouldSprint ? Math.max(4.6, baseWalk * 2.25) : Math.max(2.6, baseWalk * 1.35);
+            const followSpeed = shouldSprint
+              ? Math.max(4.6, baseWalk * 2.25)
+              : Math.max(2.6, baseWalk * 1.35);
             const step = Math.min(distSlot, followSpeed * dt);
             ped.x += (dxSlot / distSlot) * step;
             ped.z += (dzSlot / distSlot) * step;
@@ -2308,30 +2641,58 @@ export class GameEngine {
       } else if (ped.pauseTimer > 0) {
         ped.pauseTimer -= dt;
         animState = 'idle';
+      } else if (ped.routineStage === 'dwell') {
+        // Dwelling & living out daily routine at assigned city venue (Hospital, Police HQ, Cafe, Bistro, Nightclub, Plaza)
+        ped.routineDwellTimer -= dt;
+        animState = 'idle';
+
+        if (ped.routineVenueId === 'nightclub-mirage' && currentPhase !== 'day') {
+          bobY = Math.abs(Math.sin(elapsedTime * 5.2 + i * 0.8)) * 0.05;
+        }
+
+        const venue = this.world.venues.find((v) => v.id === ped.routineVenueId);
+        if (venue) {
+          const faceAngle = Math.atan2(venue.x - ped.x, venue.z - ped.z);
+          ped.heading += shortestAngleDiff(ped.heading, faceAngle) * (1 - Math.exp(-3 * dt));
+        }
+
+        if (ped.routineDwellTimer <= 0 && venue) {
+          // Stroll gently within the venue courtyard so NPCs remain lively
+          const shiftAng = ((elapsedTime * 0.37 + i * 1.9) % (Math.PI * 2));
+          ped.routineTargetX = venue.courtyardX + Math.cos(shiftAng) * 2.4;
+          ped.routineTargetZ = venue.courtyardZ + Math.sin(shiftAng) * 2.4;
+          ped.routineStage = 'travel';
+          ped.routineDwellTimer = 14 + (i % 5) * 3;
+        }
       } else {
-        ped.nextPauseCountdown -= dt;
-        if (ped.nextPauseCountdown <= 0) {
-          ped.pauseTimer = 1.4 + Math.random() * 1.6;
-          ped.nextPauseCountdown = 11 + Math.random() * 12;
-        }
-        const moveSpeed = baseWalk * rainBoost;
-        if (ped.axis === 'z') {
-          ped.z += ped.dir * moveSpeed * dt;
-          if (Math.abs(ped.z) > 128) {
-            ped.dir = (ped.dir * -1) as 1 | -1;
-          }
-          const targetH = ped.dir > 0 ? 0 : Math.PI;
-          ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-9 * dt));
+        // Travel smoothly along city sidewalks to current Daily Routine venue
+        const distDest = Math.hypot(ped.routineTargetX - ped.x, ped.routineTargetZ - ped.z);
+        if (distDest <= 1.85) {
+          ped.routineStage = 'dwell';
+          animState = 'idle';
         } else {
-          ped.x += ped.dir * moveSpeed * dt;
-          if (Math.abs(ped.x) > 128) {
-            ped.dir = (ped.dir * -1) as 1 | -1;
-          }
-          const targetH = ped.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+          const { wx, wz } = this.getRoutineWaypoint(
+            ped.x,
+            ped.z,
+            ped.routineTargetX,
+            ped.routineTargetZ
+          );
+          const dxW = wx - ped.x;
+          const dzW = wz - ped.z;
+          const distW = Math.max(0.01, Math.hypot(dxW, dzW));
+          const moveSpeed = baseWalk * rainBoost;
+          ped.x += (dxW / distW) * moveSpeed * dt;
+          ped.z += (dzW / distW) * moveSpeed * dt;
+          const targetH = Math.atan2(dxW, dzW);
           ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-9 * dt));
+          animState =
+            this.rainIntensity > 0.72 && !ped.persona.role.startsWith('police')
+              ? 'run'
+              : 'walk';
         }
-        animState = this.rainIntensity > 0.72 && !ped.persona.role.startsWith('police') ? 'run' : 'walk';
       }
+
+      ped.y = this.getGroundHeight(ped.x, ped.z);
 
       // Pedestrian vs Buildings, Trees, Poles, Hydrants, Benches & Fountains
       const pedWall = this.resolveCircleCollisions(ped.x, ped.z, 0.36);
@@ -2340,10 +2701,10 @@ export class GameEngine {
       if (pedWall.hit) {
         if (isFleeing) {
           ped.fleeAngle += Math.PI * 0.45;
-        } else if (ped.behaviorMode === 'follow') {
-          const slideAngle = ped.heading + Math.PI * 0.35;
-          ped.x += Math.sin(slideAngle) * 1.2 * dt;
-          ped.z += Math.cos(slideAngle) * 1.2 * dt;
+        } else if (ped.behaviorMode === 'follow' || ped.routineStage === 'travel') {
+          const slideAngle = ped.heading + Math.PI * 0.38;
+          ped.x += Math.sin(slideAngle) * 1.45 * dt;
+          ped.z += Math.cos(slideAngle) * 1.45 * dt;
         } else {
           ped.dir = (ped.dir * -1) as 1 | -1;
         }
@@ -2414,13 +2775,13 @@ export class GameEngine {
       ped.rig.group.rotation.y = ped.heading;
     }
 
-    // Pedestrian-to-Pedestrian separation
+    // Pedestrian-to-Pedestrian separation (skip anyone mounted inside a car)
     for (let i = 0; i < pedCount; i++) {
       const a = this.peds[i];
-      if (a.knockTimer > 0) continue;
+      if (a.knockTimer > 0 || a.ridingState === 'seated') continue;
       for (let j = i + 1; j < pedCount; j++) {
         const b = this.peds[j];
-        if (b.knockTimer > 0) continue;
+        if (b.knockTimer > 0 || b.ridingState === 'seated') continue;
         const dx = a.x - b.x;
         const dz = a.z - b.z;
         const distSq = dx * dx + dz * dz;
@@ -2541,12 +2902,21 @@ export class GameEngine {
     this.activeBench = null;
     this.health = this.maxHealth;
     if (this.activeVehicle) {
+      const v = this.activeVehicle;
+      for (const ped of this.peds) {
+        if (ped.ridingVehicle === v) {
+          this.dismountCompanionFromVehicle(ped, v);
+        }
+      }
+      if (this.playerDriverMount.parent === v.rig.group) {
+        v.rig.group.remove(this.playerDriverMount);
+      }
       this.activeVehicle = null;
       this.playerHero.group.visible = true;
     }
-    this.playerX = 0;
-    this.playerZ = 18;
-    this.playerY = 0;
+    this.playerX = -18.5;
+    this.playerZ = 29.5;
+    this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
     this.playerVy = 0;
     this.cash = Math.max(0, this.cash - 100);
     this.saveProgress();
@@ -2756,6 +3126,14 @@ export class GameEngine {
       (Math.abs(x + 20) < 12.2 && Math.abs(z + 20) < 12.2)
     ) {
       return 0.205;
+    }
+
+    // Check dedicated city venue forecourt decks (Hospital, Police HQ, Restaurants, Cafes, Nightclub)
+    for (const v of this.world.venues) {
+      if (v.kind === 'plaza') continue;
+      if (Math.abs(x - v.x) < 12.8 && Math.abs(z - v.z) < 12.8) {
+        return 0.175;
+      }
     }
 
     // Check sidewalk elevation inside city blocks
@@ -3000,6 +3378,15 @@ export class GameEngine {
     for (const gm of this.world.nightGlowMaterials) {
       gm.emissiveIntensity = 0.35 + lampFactor * 2.1;
     }
+    const clubT = this.clock.elapsedTime * 2.2;
+    this.world.nightclubGlowMaterials.forEach((ncm, idx) => {
+      const pulse = 0.5 + 0.5 * Math.sin(clubT + idx * 1.4);
+      ncm.emissiveIntensity = 0.3 + lampFactor * (0.9 + pulse * 1.5);
+      if (lampFactor > 0.2 && idx === 0) {
+        const hue = (this.clock.elapsedTime * 0.14) % 1;
+        ncm.emissive.setHSL(0.75 + (hue * 0.2 - 0.1), 0.9, 0.58);
+      }
+    });
     for (const sm of this.world.signMaterials) {
       sm.emissiveIntensity = 0.2 + lampFactor * 1.0;
     }
@@ -3157,6 +3544,11 @@ export class GameEngine {
     for (const r of this.world.ramps) {
       minimapEntities.push({ x: r.x, z: r.z, type: 'ramp' });
     }
+    for (const ven of this.world.venues) {
+      if (ven.kind !== 'plaza') {
+        minimapEntities.push({ x: ven.x, z: ven.z, type: ven.kind });
+      }
+    }
     if (this.mission) {
       minimapEntities.push({
         x: this.mission.targetX,
@@ -3173,6 +3565,12 @@ export class GameEngine {
       .filter((p) => p.behaviorMode === 'follow')
       .map((p) => p.persona.name);
 
+    const passengersNames = this.activeVehicle
+      ? this.peds
+          .filter((p) => p.ridingVehicle === this.activeVehicle && p.ridingState === 'seated')
+          .map((p) => p.persona.name)
+      : [];
+
     this.onHudUpdate({
       assetsReady: this.assetsReady,
       loadingProgress: this.loadingProgress,
@@ -3188,6 +3586,7 @@ export class GameEngine {
       nearbyNpc: this.toNpcChatTarget(nearbyPed),
       activeNpcChat: this.toNpcChatTarget(this.activeChatPed),
       followersNames,
+      passengersNames,
       health: Math.round(this.health),
       maxHealth: this.maxHealth,
       cash: this.cash,
