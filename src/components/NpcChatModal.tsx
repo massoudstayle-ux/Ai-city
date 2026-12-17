@@ -34,16 +34,19 @@ const BUILD_API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined
   .trim()
   .replace(/\/+$/, '');
 
-const EMBEDDED_SERVER_URL =
-  'https://ais-pre-qlinvmjffwefj23pb6bhgt-303318496773.europe-west2.run.app';
+const EMBEDDED_SERVER_URL = 'https://midan-3d-open-world-city.ai.studio';
 
 const SERVER_URL_STORAGE_KEY = 'midan_server_url_v1';
 
 function readStoredServerUrl(): string {
   try {
-    return (localStorage.getItem(SERVER_URL_STORAGE_KEY) || '')
+    const val = (localStorage.getItem(SERVER_URL_STORAGE_KEY) || '')
       .trim()
       .replace(/\/+$/, '');
+    if (/ais-(dev|pre)-/i.test(val)) {
+      return '';
+    }
+    return val;
   } catch {
     return '';
   }
@@ -290,32 +293,41 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         return;
       }
 
-      const res = await fetch(`${serverBaseUrl}/api/npc-voice-reply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          npcId: npc.id,
-          npcName: npc.name,
-          npcRoleLabel: npc.roleLabel,
-          npcPersonality: npc.personality,
-          npcBackstory: npc.backstory,
-          npcSpeakingStyle: npc.speakingStyle,
-          voice: npc.voice,
-          voiceStyle: npc.voiceStyle,
-          playerMessage: trimmed,
-          history: historySnapshot,
-          worldContext: {
-            districtName,
-            wantedLevel,
-            cash,
-            stuntsCompleted,
-            missionsCompleted,
-            scared: npc.scared,
-          },
-        }),
-      });
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+      let res: Response;
+      let rawText: string;
+      try {
+        res = await fetch(`${serverBaseUrl}/api/npc-voice-reply`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            npcId: npc.id,
+            npcName: npc.name,
+            npcRoleLabel: npc.roleLabel,
+            npcPersonality: npc.personality,
+            npcBackstory: npc.backstory,
+            npcSpeakingStyle: npc.speakingStyle,
+            voice: npc.voice,
+            voiceStyle: npc.voiceStyle,
+            playerMessage: trimmed,
+            history: historySnapshot,
+            worldContext: {
+              districtName,
+              wantedLevel,
+              cash,
+              stuntsCompleted,
+              missionsCompleted,
+              scared: npc.scared,
+            },
+          }),
+        });
+        rawText = await res.text();
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
 
-      const rawText = await res.text();
       const data = tryParseJson(rawText);
 
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
@@ -352,15 +364,18 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       ownedUrlsRef.current.add(blobUrl);
       setLastAudioUrl(blobUrl);
       playAudioUrl(blobUrl);
-    } catch {
+    } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
+        const isTimeout = err instanceof DOMException && err.name === 'AbortError';
         if (nativeApk) {
           setShowServerSetup(true);
         }
         setErrorMsg(
-          nativeApk
-            ? 'تعذر الاتصال بخادم AI من APK. تحقق من الإنترنت أو الصق رابط خادمك العام (Render / Cloud Run).'
-            : 'Network error while contacting Gemini voice service.'
+          isTimeout
+            ? 'استغرق الخادم وقتاً طويلاً للرد. حاول مرة أخرى.'
+            : nativeApk
+              ? 'تعذر الاتصال بخادم AI من التطبيق (رابط المعاينة محمي بتسجيل دخول Google). افتح Deploy في AI Studio على كمبيوتر أو انشر الخادم على Render ثم الصق الرابط العام في حقل AI Link.'
+              : 'تعذر الاتصال بخادم Gemini. تأكد من تشغيل الخادم وحاول مرة أخرى.'
         );
       }
     } finally {

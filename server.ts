@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import type { Request, Response } from 'express';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 
 interface ChatHistoryTurn {
   sender: 'player' | 'npc';
@@ -304,18 +304,29 @@ async function startServer(): Promise<void> {
       .filter(Boolean)
       .join('\n');
 
+    const historyLines = contents
+      .slice(0, -1)
+      .map((turn) => `${turn.role === 'model' ? npcName : 'Player'}: ${turn.parts.map((p) => p.text).join(' ')}`)
+      .join('\n');
+    const latestPlayerText = contents[contents.length - 1]?.parts.map((p) => p.text).join(' ') || playerMessage;
+    const interactionInput = historyLines
+      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nReply as ${npcName} in 1-2 short natural spoken English sentences.`
+      : latestPlayerText;
+
     try {
-      let response;
+      let interaction;
       try {
-        response = await withRetry(
+        interaction = await withRetry(
           () =>
-            clients.ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents,
-              config: {
-                systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            clients.audioAi.interactions.create({
+              model: 'gemini-3.5-flash-lite',
+              input: interactionInput,
+              system_instruction: systemInstruction,
+              generation_config: {
+                thinking_level: 'minimal',
               },
+              stream: false,
+              store: false,
             }),
           2
         );
@@ -323,17 +334,19 @@ async function startServer(): Promise<void> {
         if (!isTransientOverload(primaryErr)) {
           throw primaryErr;
         }
-        response = await clients.ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        interaction = await clients.audioAi.interactions.create({
+          model: 'gemini-4-hydrogen',
+          input: interactionInput,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: 'low',
           },
+          stream: false,
+          store: false,
         });
       }
 
-      const replyText = response.text?.trim();
+      const replyText = interaction.output_text?.trim();
       if (!replyText) {
         res.status(502).json({
           errorCode: 'EMPTY_REPLY',
