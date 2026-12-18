@@ -430,3 +430,164 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
+
+export function createInteriorFloorTexture(
+  style: 'restaurant' | 'cafe' | 'hospital' | 'police',
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  if (style === 'cafe') {
+    // Warm herringbone / timber plank wood floor
+    ctx.fillStyle = '#5c3c24';
+    ctx.fillRect(0, 0, size, size);
+    const plankH = 32;
+    const plankW = 128;
+    for (let y = 0; y < size; y += plankH) {
+      const offset = ((y / plankH) % 2) * (plankW * 0.5);
+      for (let x = -plankW; x < size + plankW; x += plankW) {
+        const shade = 75 + Math.floor(Math.random() * 24);
+        ctx.fillStyle = `rgb(${shade + 22},${Math.floor(shade * 0.72)},${Math.floor(shade * 0.44)})`;
+        ctx.fillRect(x + offset + 2, y + 2, plankW - 3, plankH - 3);
+      }
+    }
+  } else if (style === 'restaurant') {
+    // Warm terracotta & cream ceramic bistro tiles
+    const step = 64;
+    for (let y = 0; y < size; y += step) {
+      for (let x = 0; x < size; x += step) {
+        const alt = ((x / step) + (y / step)) % 2 === 0;
+        ctx.fillStyle = alt ? '#e7dcc8' : '#b86e4b';
+        ctx.fillRect(x, y, step, step);
+        ctx.strokeStyle = 'rgba(45,30,20,0.22)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x + 1, y + 1, step - 2, step - 2);
+      }
+    }
+  } else if (style === 'hospital') {
+    // Clean medical vinyl terrazzo tile
+    ctx.fillStyle = '#e2edf5';
+    ctx.fillRect(0, 0, size, size);
+    const step = 64;
+    for (let y = 0; y < size; y += step) {
+      for (let x = 0; x < size; x += step) {
+        ctx.fillStyle = ((x / step + y / step) % 2 === 0) ? '#ecf4fa' : '#dceaf4';
+        ctx.fillRect(x + 1, y + 1, step - 2, step - 2);
+      }
+    }
+    ctx.strokeStyle = '#9cc2d9';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i <= size; i += step) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i, size);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(size, i);
+      ctx.stroke();
+    }
+  } else {
+    // Police HQ slate granite floor tiles
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(0, 0, size, size);
+    const step = 64;
+    for (let y = 0; y < size; y += step) {
+      for (let x = 0; x < size; x += step) {
+        const alt = ((x / step + y / step) % 2 === 0);
+        ctx.fillStyle = alt ? '#3e4d63' : '#2f3c4f';
+        ctx.fillRect(x + 1, y + 1, step - 2, step - 2);
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(5, 5);
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+export function createMenuBoardTexture(
+  title: string,
+  subtitle: string,
+  lines: string[],
+  bgHex: string,
+  accentHex: string
+): THREE.CanvasTexture {
+  const w = 512;
+  const h = 320;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = bgHex;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 6;
+  ctx.strokeRect(10, 10, w - 20, h - 20);
+
+  ctx.fillStyle = accentHex;
+  ctx.font = 'bold 34px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, w / 2, 46);
+
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 18px sans-serif';
+  ctx.fillText(subtitle, w / 2, 78);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(34, 98);
+  ctx.lineTo(w - 34, 98);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 22px sans-serif';
+  lines.slice(0, 4).forEach((line, idx) => {
+    ctx.fillText(line, w / 2, 134 + idx * 44);
+  });
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createDoorThresholdTexture(
+  title: string,
+  accentHex: string
+): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#0c1322';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 6;
+  ctx.strokeRect(6, 6, w - 12, h - 12);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, w / 2, h / 2);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}

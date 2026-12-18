@@ -500,6 +500,8 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
               followersCount: npc.followersCount,
               currentActivity: npc.currentActivity,
               currentRoutinePlace: npc.currentRoutinePlace,
+              insideVenueLabel: npc.insideVenueLabel,
+              customerState: npc.customerState,
             },
           }),
         });

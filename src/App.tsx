@@ -16,6 +16,8 @@ import {
   CloudRain,
   CloudFog,
   CloudLightning,
+  Zap,
+  DoorOpen,
 } from 'lucide-react';
 import { GameEngine } from './game/GameEngine';
 import { GameHudState } from './game/types';
@@ -23,6 +25,7 @@ import { TouchJoystick } from './components/TouchJoystick';
 import { ActionButtons } from './components/ActionButtons';
 import { Minimap } from './components/Minimap';
 import { NpcChatMessage, NpcChatModal } from './components/NpcChatModal';
+import { VenueShopModal } from './components/VenueShopModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
 const INITIAL_HUD: GameHudState = {
@@ -35,6 +38,16 @@ const INITIAL_HUD: GameHudState = {
   canEnterVehicle: false,
   nearbyVehicleLabel: '',
   currentVehicleLabel: '',
+  canEnterBuilding: false,
+  nearbyBuildingLabel: '',
+  inInterior: false,
+  activeInteriorId: null,
+  activeInteriorLabel: '',
+  canExitBuilding: false,
+  canUseCounter: false,
+  counterPromptLabel: '',
+  shopMenu: null,
+  speedBoostActive: false,
   canSitBench: false,
   isSitting: false,
   nearbyNpc: null,
@@ -200,9 +213,23 @@ export default function App() {
                 wantedLevel={hud.wantedLevel}
               />
               <div className="flex flex-col items-start gap-1">
-                <div className="rounded-lg border border-white/15 bg-[#0c121e]/85 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-slate-200 shadow">
-                  {hud.districtName}
+                <div className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0c121e]/85 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-slate-200 shadow">
+                  {hud.inInterior && <DoorOpen className="h-3 w-3 shrink-0 text-amber-300" />}
+                  <span>
+                    {hud.inInterior && hud.activeInteriorLabel
+                      ? `داخل: ${hud.activeInteriorLabel}`
+                      : hud.districtName}
+                  </span>
                 </div>
+                {hud.speedBoostActive && (
+                  <div
+                    dir="rtl"
+                    className="flex items-center gap-1 rounded-lg border border-amber-400/40 bg-[#0c121e]/90 px-2 py-0.5 text-[10px] sm:text-[11px] font-bold text-amber-300 shadow"
+                  >
+                    <Zap className="h-3 w-3 shrink-0 text-amber-300" />
+                    <span>نشاط إضافي · سرعة أعلى</span>
+                  </div>
+                )}
                 {hud.followersNames.length > 0 && (
                   <div
                     dir="rtl"
@@ -312,7 +339,7 @@ export default function App() {
                       ${hud.cash.toLocaleString()}
                     </span>
                     <span className="font-display-num text-[10px] font-bold text-slate-300">
-                      {hud.health}%
+                      {hud.maxHealth > 100 ? `${hud.health}/${hud.maxHealth}` : `${hud.health}%`}
                     </span>
                   </div>
 
@@ -322,7 +349,12 @@ export default function App() {
                       className={`h-full transition-all duration-150 ${
                         hud.health > 40 ? 'bg-emerald-400' : 'bg-rose-500'
                       }`}
-                      style={{ width: `${Math.max(0, Math.min(100, hud.health))}%` }}
+                      style={{
+                        width: `${Math.max(
+                          0,
+                          Math.min(100, (hud.health / Math.max(100, hud.maxHealth)) * 100)
+                        )}%`,
+                      }}
                     />
                   </div>
 
@@ -359,7 +391,7 @@ export default function App() {
           )}
 
           {/* Bottom Controls: Left Virtual Joystick + Right Action Buttons */}
-          {!hud.activeNpcChat && (
+          {!hud.activeNpcChat && !hud.shopMenu && (
             <div className="flex items-end justify-between pb-0.5 sm:pb-2">
               <div className="pointer-events-auto">
                 <TouchJoystick
@@ -378,6 +410,11 @@ export default function App() {
                   inVehicle={hud.inVehicle}
                   canEnterVehicle={hud.canEnterVehicle}
                   nearbyVehicleLabel={hud.nearbyVehicleLabel}
+                  canEnterBuilding={hud.canEnterBuilding}
+                  nearbyBuildingLabel={hud.nearbyBuildingLabel}
+                  canExitBuilding={hud.canExitBuilding}
+                  canUseCounter={hud.canUseCounter}
+                  counterPromptLabel={hud.counterPromptLabel}
                   canSitBench={hud.canSitBench}
                   isSitting={hud.isSitting}
                   nearbyNpcName={hud.nearbyNpc?.name ?? ''}
@@ -390,6 +427,8 @@ export default function App() {
                   onJump={() => engineRef.current?.triggerJumpOrHandbrake()}
                   onAttack={() => engineRef.current?.triggerAttack()}
                   onEnterExit={() => engineRef.current?.requestEnterExit()}
+                  onEnterExitBuilding={() => engineRef.current?.requestEnterOrExitBuilding()}
+                  onOpenCounter={() => engineRef.current?.openCounterShop()}
                   onSitBench={() => engineRef.current?.requestSitOrStand()}
                   onTalkNpc={() => engineRef.current?.startNpcChat()}
                   onGasChange={(pressed) => {
@@ -407,6 +446,19 @@ export default function App() {
                 />
               </div>
             </div>
+          )}
+
+          {/* Venue Shop / Service Menu Modal */}
+          {hud.shopMenu && !hud.paused && (
+            <VenueShopModal
+              menu={hud.shopMenu}
+              cash={hud.cash}
+              health={hud.health}
+              maxHealth={hud.maxHealth}
+              wantedLevel={hud.wantedLevel}
+              onBuy={(itemId) => engineRef.current?.buyVenueItem(itemId)}
+              onClose={() => engineRef.current?.closeCounterShop()}
+            />
           )}
 
           {/* Interactive Gemini AI NPC Dialogue Drawer */}

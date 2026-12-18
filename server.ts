@@ -27,6 +27,8 @@ interface WorldContextPayload {
   followersCount?: number;
   currentActivity?: string;
   currentRoutinePlace?: string;
+  insideVenueLabel?: string;
+  customerState?: string;
 }
 
 interface NpcVoiceChatRequestBody {
@@ -573,6 +575,8 @@ async function startServer(): Promise<void> {
         : 0;
     const currentActivity = clampText(ctx.currentActivity, 140);
     const currentRoutinePlace = clampText(ctx.currentRoutinePlace, 100);
+    const insideVenueLabel = clampText(ctx.insideVenueLabel, 100);
+    const customerState = clampText(ctx.customerState, 100);
 
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -609,6 +613,9 @@ async function startServer(): Promise<void> {
       `- District: ${districtName} | Time: ${timePhase} | Weather: ${weather}`,
       currentRoutinePlace || currentActivity
         ? `- Your current routine: ${currentActivity || 'walking the city'} near ${currentRoutinePlace || districtName}`
+        : '',
+      insideVenueLabel
+        ? `- You are currently INSIDE "${insideVenueLabel}" (${customerState || 'working or relaxing inside'}). Speak naturally about this venue, its counter/menu, or your visit!`
         : '',
       nearbyCarSummary ? `- Nearby vehicle you can see: ${nearbyCarSummary}` : '',
       `- Player wanted level: ${wantedLevel}/5 stars | Visible cash: $${cash} | Missions: ${missions} | Stunt jumps: ${stunts} | Followers with player: ${followersCount}`,

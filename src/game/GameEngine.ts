@@ -14,6 +14,7 @@ import {
   TimeOfDayPreset,
   TouchInputState,
   VehicleKind,
+  VenueShopMenu,
   WeatherPreset,
 } from './types';
 import {
@@ -38,6 +39,13 @@ import {
   clearExternalVehicleCache,
 } from './externalVehicleLoader';
 import { CityWorld, buildCityWorld } from './world';
+import {
+  InteriorActor,
+  InteriorDoorPortal,
+  InteriorRoom,
+  InteriorsWorld,
+  buildCityInteriors,
+} from './interiors';
 import { SoundEngine } from './sound';
 import { DeviceRenderProfile, detectDeviceProfile } from './deviceProfile';
 
@@ -156,6 +164,13 @@ export class GameEngine {
   private sunLight: THREE.DirectionalLight;
   private rimLight: THREE.DirectionalLight;
   private world: CityWorld;
+  private interiors: InteriorsWorld;
+  private activeInterior: InteriorRoom | null = null;
+  private activePortalOutPos: { x: number; z: number; heading: number } | null = null;
+  private activeShopMenu: VenueShopMenu | null = null;
+  private activeChatInteriorActor: InteriorActor | null = null;
+  private speedBoostTimer = 0;
+  private savedFog: THREE.Fog | THREE.FogExp2 | null = null;
   private sound = new SoundEngine();
   private deviceProfile: DeviceRenderProfile;
   private isSoftwareGl: boolean;
@@ -322,6 +337,7 @@ export class GameEngine {
     const skyColor = new THREE.Color(0x88ccf8);
     this.scene.background = skyColor;
     this.scene.fog = new THREE.FogExp2(0xa5daf9, 0.0032);
+    this.savedFog = this.scene.fog;
 
     // Procedural Studio Environment Map (RoomEnvironment)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -526,6 +542,16 @@ export class GameEngine {
 
     // Contact shadow texture shared across actors
     const shadowTex = createContactShadowTexture();
+
+    // Enterable 3D Interiors & Front-Door Portals (Hospital, Police HQ, Restaurants, Cafes)
+    this.interiors = buildCityInteriors(
+      this.scene,
+      this.world.venues,
+      maxAnisotropy,
+      shadowTex,
+      this.deviceProfile.isMobile,
+      this.isSoftwareGl
+    );
 
     // Main Playable Hero Character (Skeletal Rig + AnimationMixer)
     this.playerHero = new HeroCharacter(
@@ -1163,8 +1189,194 @@ export class GameEngine {
     this.input.attack = true;
   }
 
+  public requestEnterOrExitBuilding(): void {
+    this.sound.unlock();
+    if (!this.started || this.paused || this.activeVehicle || this.wasted) return;
+
+    if (this.activeInterior) {
+      const room = this.activeInterior;
+      room.group.visible = false;
+      this.activeInterior = null;
+      this.activeShopMenu = null;
+      this.activeBench = null;
+      this.scene.fog = this.savedFog;
+
+      const out = this.activePortalOutPos ?? { x: 0, z: 22, heading: 0 };
+      const safeOut = this.resolveCircleCollisions(out.x, out.z, 0.45);
+      this.playerX = safeOut.x;
+      this.playerZ = safeOut.z;
+      this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
+      this.playerVy = 0;
+      this.playerHeading = out.heading;
+      this.cameraYaw = out.heading + Math.PI;
+      this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+      this.playerHero.group.rotation.y = this.playerHeading;
+
+      // Bring following companions back out with the player
+      this.peds.forEach((ped, idx) => {
+        if (ped.behaviorMode === 'follow' && ped.ridingState === 'none') {
+          const ang = out.heading + Math.PI + (idx % 2 === 0 ? -0.7 : 0.7);
+          const fx = safeOut.x + Math.sin(ang) * 1.5;
+          const fz = safeOut.z + Math.cos(ang) * 1.5;
+          const safeF = this.resolveCircleCollisions(fx, fz, 0.36);
+          ped.x = safeF.x;
+          ped.z = safeF.z;
+          ped.y = this.getGroundHeight(ped.x, ped.z);
+          ped.rig.group.visible = true;
+          ped.rig.group.position.set(ped.x, ped.y, ped.z);
+        }
+      });
+
+      this.sound.playDoor();
+      this.showToast(`خرجت من ${room.nameAr}`);
+      this.emitHud();
+      return;
+    }
+
+    const portal = this.findNearestDoorPortal(2.8);
+    if (!portal) return;
+    const room = this.interiors.rooms.get(portal.venueId);
+    if (!room) return;
+
+    this.activePortalOutPos = {
+      x: portal.exitOutX,
+      z: portal.exitOutZ,
+      heading: portal.exitOutHeading,
+    };
+    this.activeBench = null;
+    this.crouching = false;
+    this.activeShopMenu = null;
+    this.activeInterior = room;
+    room.group.visible = true;
+    this.scene.fog = null;
+    this.rainLines.visible = false;
+    this.splashPoints.visible = false;
+
+    this.playerX = room.spawnX;
+    this.playerY = room.floorY;
+    this.playerZ = room.spawnZ;
+    this.playerVy = 0;
+    this.playerHeading = room.spawnHeading;
+    this.cameraYaw = 0;
+    this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+    this.playerHero.group.rotation.y = this.playerHeading;
+
+    // Bring following companions inside with the player
+    let folIdx = 0;
+    for (const ped of this.peds) {
+      if (ped.behaviorMode === 'follow' && ped.ridingState === 'none') {
+        ped.x = room.spawnX + (folIdx % 2 === 0 ? -1.25 : 1.25);
+        ped.z = room.spawnZ + 0.7;
+        ped.y = room.floorY;
+        ped.heading = room.spawnHeading;
+        ped.rig.group.visible = true;
+        ped.rig.group.position.set(ped.x, ped.y, ped.z);
+        folIdx++;
+      }
+    }
+
+    this.sound.playDoor();
+    this.showToast(`دخلت إلى ${room.nameAr}`);
+    this.emitHud();
+  }
+
+  public openCounterShop(): void {
+    if (!this.activeInterior || this.activeVehicle || this.wasted) return;
+    this.sound.unlock();
+    this.activeShopMenu = this.activeInterior.shopMenu;
+    this.input.moveX = 0;
+    this.input.moveY = 0;
+    this.input.sprint = false;
+    this.keys = {};
+    this.emitHud();
+  }
+
+  public closeCounterShop(): void {
+    if (this.activeShopMenu) {
+      this.activeShopMenu = null;
+      this.emitHud();
+    }
+  }
+
+  public buyVenueItem(itemId: string): void {
+    if (!this.activeInterior) return;
+    const item = this.activeInterior.shopMenu.items.find((i) => i.id === itemId);
+    if (!item) return;
+
+    if (item.clearWanted && this.wantedLevel <= 0) {
+      this.showToast('ليس لديك نجوم مطاردة حالياً!');
+      this.emitHud();
+      return;
+    }
+
+    if (this.cash < item.price) {
+      this.showToast('رصيدك غير كافٍ لإتمام الشراء!');
+      this.emitHud();
+      return;
+    }
+
+    this.cash -= item.price;
+    if (item.maxHealthBoost) {
+      this.maxHealth = Math.min(150, Math.max(this.maxHealth, 100 + item.maxHealthBoost));
+    }
+    if (item.healAmount) {
+      this.health = Math.min(this.maxHealth, this.health + item.healAmount);
+    }
+    if (item.nitroAmount) {
+      this.nitro = Math.min(100, this.nitro + item.nitroAmount);
+    }
+    if (item.speedBoostSeconds) {
+      this.speedBoostTimer = Math.max(this.speedBoostTimer, item.speedBoostSeconds);
+    }
+    if (item.clearWanted) {
+      this.wantedLevel = 0;
+      this.wantedCooldown = 0;
+    }
+
+    if (item.category === 'medical') {
+      this.sound.playHeal();
+    } else {
+      this.sound.playPurchase();
+    }
+    this.saveProgress();
+    this.showToast(`تمت الخدمة: ${item.nameAr} (-$${item.price})`);
+    this.emitHud();
+  }
+
   public startNpcChat(): void {
     if (!this.started || this.paused || this.activeVehicle || this.wasted) return;
+
+    // Prioritize nearby interior staff/customers when inside a venue
+    if (this.activeInterior) {
+      const actor = this.findNearestInteriorTalkable(4.2);
+      const pedInside = this.findNearestTalkableNpc(4.2);
+      const distActor = actor ? Math.hypot(actor.x - this.playerX, actor.z - this.playerZ) : Infinity;
+      const distPed =
+        pedInside && pedInside.behaviorMode === 'follow'
+          ? Math.hypot(pedInside.x - this.playerX, pedInside.z - this.playerZ)
+          : Infinity;
+
+      if (actor && distActor <= distPed) {
+        this.activeChatPed = null;
+        this.activeChatInteriorActor = actor;
+        this.activeShopMenu = null;
+        this.activeBench = null;
+        if (actor.state !== 'sitting') {
+          actor.heading = Math.atan2(this.playerX - actor.x, this.playerZ - actor.z);
+          actor.mesh.rotation.y = actor.heading;
+        }
+        this.playerHeading = Math.atan2(actor.x - this.playerX, actor.z - this.playerZ);
+        this.playerHero.group.rotation.y = this.playerHeading;
+        this.input.moveX = 0;
+        this.input.moveY = 0;
+        this.input.sprint = false;
+        this.keys = {};
+        this.sound.unlock();
+        this.emitHud();
+        return;
+      }
+    }
+
     const target = this.findNearestTalkableNpc(4.5);
     if (!target) return;
 
@@ -1172,6 +1384,8 @@ export class GameEngine {
       this.activeChatPed.inConversation = false;
     }
 
+    this.activeChatInteriorActor = null;
+    this.activeShopMenu = null;
     this.activeChatPed = target;
     this.activeBench = null;
     target.inConversation = true;
@@ -1190,14 +1404,54 @@ export class GameEngine {
   }
 
   public endNpcChat(): void {
+    let changed = false;
     if (this.activeChatPed) {
       this.activeChatPed.inConversation = false;
       this.activeChatPed = null;
+      changed = true;
+    }
+    if (this.activeChatInteriorActor) {
+      this.activeChatInteriorActor = null;
+      changed = true;
+    }
+    if (changed) {
       this.emitHud();
     }
   }
 
   public applyNpcAiAction(payload: NpcActionPayload): void {
+    const interiorActor =
+      this.activeChatInteriorActor &&
+      this.activeChatInteriorActor.persona.id === payload.npcId
+        ? this.activeChatInteriorActor
+        : null;
+
+    if (interiorActor) {
+      if (payload.mood) interiorActor.mood = payload.mood;
+      if (typeof payload.trustDelta === 'number' && Number.isFinite(payload.trustDelta)) {
+        interiorActor.trust = Math.max(-100, Math.min(100, interiorActor.trust + Math.round(payload.trustDelta)));
+      }
+      if (payload.memorySummary) interiorActor.memoryNote = payload.memorySummary;
+
+      if (payload.action === 'warn_police' || (payload.action === 'flee' && interiorActor.persona.role.startsWith('police'))) {
+        this.raiseWanted(1, `${interiorActor.persona.name} أبلغ الشرطة!`);
+      } else if (payload.action === 'gift_cash') {
+        const gift = Math.max(10, Math.min(50, Math.round(payload.giftCash || 20)));
+        this.cash += gift;
+        this.sound.playCash();
+        this.saveProgress();
+        this.showToast(`أعطاك ${interiorActor.persona.name} +$${gift}`);
+      } else if (payload.action === 'flee') {
+        interiorActor.scared = true;
+        interiorActor.scaredTimer = 10;
+        this.showToast(`ابتعد ${interiorActor.persona.name} قلقاً!`);
+      } else if (payload.action === 'cheer') {
+        this.showToast(`${interiorActor.persona.name} سعيد جداً بك!`);
+      }
+      this.emitHud();
+      return;
+    }
+
     const ped = this.peds.find((p) => p.persona.id === payload.npcId);
     if (!ped) return;
 
@@ -1325,25 +1579,45 @@ export class GameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const activeTag = document.activeElement?.tagName;
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') {
-      if (e.code === 'Escape' && this.activeChatPed) {
+      if (e.code === 'Escape' && (this.activeChatPed || this.activeChatInteriorActor)) {
         this.endNpcChat();
       }
       return;
     }
 
-    if (e.code === 'Escape' && this.activeChatPed) {
-      this.endNpcChat();
-      return;
+    if (e.code === 'Escape') {
+      if (this.activeShopMenu) {
+        this.closeCounterShop();
+        return;
+      }
+      if (this.activeChatPed || this.activeChatInteriorActor) {
+        this.endNpcChat();
+        return;
+      }
     }
 
-    if (this.activeChatPed) return;
+    if (this.activeChatPed || this.activeChatInteriorActor || this.activeShopMenu) return;
 
     this.keys[e.code] = true;
     if (e.code === 'KeyG') {
       this.requestSitOrStand();
     }
+    if (e.code === 'KeyB' && this.activeInterior && this.isNearInteriorCounter(2.9)) {
+      this.openCounterShop();
+      return;
+    }
     if (e.code === 'KeyF' || e.code === 'KeyE') {
-      if (!this.activeVehicle && !this.findNearestVehicle(4.4) && (this.activeBench || this.findNearestBench(2.4))) {
+      if (this.activeInterior) {
+        if (this.isNearInteriorCounter(2.8)) {
+          this.openCounterShop();
+        } else if (this.isNearInteriorExit(2.4)) {
+          this.requestEnterOrExitBuilding();
+        } else if (this.activeBench || this.findNearestBench(2.4)) {
+          this.requestSitOrStand();
+        }
+      } else if (!this.activeVehicle && !this.findNearestVehicle(4.4) && this.findNearestDoorPortal(2.8)) {
+        this.requestEnterOrExitBuilding();
+      } else if (!this.activeVehicle && !this.findNearestVehicle(4.4) && (this.activeBench || this.findNearestBench(2.4))) {
         this.requestSitOrStand();
       } else {
         this.requestEnterExit();
@@ -1403,10 +1677,14 @@ export class GameEngine {
   }
 
   private update(dt: number): void {
-    // Ocean animation & mission beacon spin even on title screen
+    // Ocean animation, glowing venue door portals & mission beacon spin
     this.world.oceanUniforms.uTime.value += dt;
+    this.interiors.updatePortals(this.clock.elapsedTime);
     if (this.world.missionBeacon.visible) {
       this.world.missionBeacon.rotation.y += dt * 1.4;
+    }
+    if (this.speedBoostTimer > 0) {
+      this.speedBoostTimer = Math.max(0, this.speedBoostTimer - dt);
     }
 
     // Atmosphere, Day/Night cycle, Rain, Fog & Fountain water droplets
@@ -1474,6 +1752,9 @@ export class GameEngine {
     }
 
     const chatPed = this.activeChatPed;
+    const chatActor = this.activeChatInteriorActor;
+    const uiBlocked = Boolean(chatPed || chatActor || this.activeShopMenu);
+
     if (chatPed) {
       this.playerHero.setMotionState('idle', dt);
       if (chatPed.inConversation) {
@@ -1486,6 +1767,19 @@ export class GameEngine {
       }
 
       const playerLookAngle = Math.atan2(chatPed.x - this.playerX, chatPed.z - this.playerZ);
+      this.playerHeading += shortestAngleDiff(this.playerHeading, playerLookAngle) * (1 - Math.exp(-10 * dt));
+      this.playerHero.group.rotation.y = this.playerHeading;
+    } else if (chatActor) {
+      this.playerHero.setMotionState('idle', dt);
+      if (chatActor.external) {
+        setExternalNpcAnimState(chatActor.external, chatActor.state === 'sitting' ? 'sit' : 'idle', dt);
+      }
+      if (chatActor.state !== 'sitting') {
+        const targetAngle = Math.atan2(this.playerX - chatActor.x, this.playerZ - chatActor.z);
+        chatActor.heading += shortestAngleDiff(chatActor.heading, targetAngle) * (1 - Math.exp(-10 * dt));
+        chatActor.mesh.rotation.y = chatActor.heading;
+      }
+      const playerLookAngle = Math.atan2(chatActor.x - this.playerX, chatActor.z - this.playerZ);
       this.playerHeading += shortestAngleDiff(this.playerHeading, playerLookAngle) * (1 - Math.exp(-10 * dt));
       this.playerHero.group.rotation.y = this.playerHeading;
     }
@@ -1507,30 +1801,30 @@ export class GameEngine {
       this.cameraPitch = THREE.MathUtils.clamp(
         this.cameraPitch + this.input.cameraDeltaY,
         0.08,
-        chatPed ? 0.85 : 1.05
+        chatPed || chatActor ? 0.85 : 1.05
       );
       this.input.cameraDeltaX = 0;
       this.input.cameraDeltaY = 0;
     }
 
-    // Combine touch + keyboard inputs (suspended for player while chatting, while world keeps running)
+    // Combine touch + keyboard inputs (suspended for player while chatting or shopping)
     const kbX = (this.keys['KeyD'] || this.keys['ArrowRight'] ? 1 : 0) - (this.keys['KeyA'] || this.keys['ArrowLeft'] ? 1 : 0);
     const kbY = (this.keys['KeyW'] || this.keys['ArrowUp'] ? 1 : 0) - (this.keys['KeyS'] || this.keys['ArrowDown'] ? 1 : 0);
-    const joyX = chatPed ? 0 : Math.abs(this.input.moveX) > 0.05 ? this.input.moveX : kbX;
-    const joyY = chatPed ? 0 : Math.abs(this.input.moveY) > 0.05 ? this.input.moveY : kbY;
+    const joyX = uiBlocked ? 0 : Math.abs(this.input.moveX) > 0.05 ? this.input.moveX : kbX;
+    const joyY = uiBlocked ? 0 : Math.abs(this.input.moveY) > 0.05 ? this.input.moveY : kbY;
 
-    const sprint = !chatPed && (this.input.sprint || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']));
-    const jumpPressed = !chatPed && (this.input.jump || (Boolean(this.keys['Space']) && !this.prevJumpKey));
+    const sprint = !uiBlocked && (this.input.sprint || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']));
+    const jumpPressed = !uiBlocked && (this.input.jump || (Boolean(this.keys['Space']) && !this.prevJumpKey));
     this.prevJumpKey = Boolean(this.keys['Space']);
     this.input.jump = false;
 
-    const attackPressed = !chatPed && (this.input.attack || Boolean(this.keys['KeyJ'] || this.keys['Enter']));
+    const attackPressed = !uiBlocked && (this.input.attack || Boolean(this.keys['KeyJ'] || this.keys['Enter']));
     this.input.attack = false;
 
-    const gas = !chatPed && (this.input.gas || Boolean(this.keys['KeyW'] || this.keys['ArrowUp']));
-    const brake = !chatPed && (this.input.brake || Boolean(this.keys['KeyS'] || this.keys['ArrowDown']));
-    const nitroPressed = !chatPed && (this.input.nitro || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']));
-    const handbrake = !chatPed && Boolean(this.keys['Space']);
+    const gas = !uiBlocked && (this.input.gas || Boolean(this.keys['KeyW'] || this.keys['ArrowUp']));
+    const brake = !uiBlocked && (this.input.brake || Boolean(this.keys['KeyS'] || this.keys['ArrowDown']));
+    const nitroPressed = !uiBlocked && (this.input.nitro || Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight']));
+    const handbrake = !uiBlocked && Boolean(this.keys['Space']);
 
     if (this.input.horn && !this.prevHornState && this.activeVehicle) {
       this.sound.playHorn();
@@ -1548,10 +1842,10 @@ export class GameEngine {
     }
     this.prevHornState = this.input.horn;
 
-    // Handle sit / stand bench request
+    // Handle sit / stand bench or chair request
     if (this.input.sitRequested) {
       this.input.sitRequested = false;
-      if (!this.activeVehicle && !chatPed) {
+      if (!this.activeVehicle && !uiBlocked) {
         this.handleSitOrStand();
       }
     }
@@ -1559,14 +1853,14 @@ export class GameEngine {
     // Handle enter / exit vehicle request
     if (this.input.enterExitRequested) {
       this.input.enterExitRequested = false;
-      if (!chatPed) {
+      if (!uiBlocked) {
         this.handleEnterOrExitVehicle();
       }
     }
 
     // Update Player (On Foot vs Driving)
     let isNitroActive = false;
-    if (!chatPed) {
+    if (!uiBlocked) {
       if (this.activeVehicle) {
         isNitroActive = this.updatePlayerDriving(dt, this.activeVehicle, joyX, gas, brake, nitroPressed, handbrake);
       } else {
@@ -1574,17 +1868,20 @@ export class GameEngine {
       }
     }
 
-    // Update other Vehicles (AI traffic & Police chase — NEVER freezes during NPC chat!)
+    // Update City Traffic & Pedestrians outdoors, plus active Interior Staff & Customers indoors
     this.updateOtherVehicles(dt);
-
-    // Update Pedestrians (Alive, walking, reacting, following, fleeing — NEVER freezes!)
     this.updatePedestrians(dt);
+    if (this.activeInterior) {
+      this.updateInteriorActors(this.activeInterior, dt);
+    }
 
     // Update Collectibles
-    this.updateCollectibles(dt);
+    if (!this.activeInterior) {
+      this.updateCollectibles(dt);
+    }
 
     // Update Mission
-    if (!chatPed) {
+    if (!uiBlocked && !this.activeInterior) {
       this.updateMission(dt);
     }
 
@@ -1600,19 +1897,27 @@ export class GameEngine {
       }
     }
 
-    // Update Camera (Two-shot conversation framing vs normal third-person)
-    if (this.activeChatPed) {
-      const midX = (this.playerX + this.activeChatPed.x) * 0.5;
-      const midZ = (this.playerZ + this.activeChatPed.z) * 0.5;
-      const chatDist = 4.1;
+    // Update Camera (Two-shot conversation framing vs normal/interior third-person)
+    if (chatPed || chatActor) {
+      const tx = chatActor ? chatActor.x : chatPed!.x;
+      const tz = chatActor ? chatActor.z : chatPed!.z;
+      const midX = (this.playerX + tx) * 0.5;
+      const midZ = (this.playerZ + tz) * 0.5;
+      const chatDist = this.activeInterior ? 3.1 : 4.1;
       const chatPitch = THREE.MathUtils.clamp(this.cameraPitch, 0.12, 0.48);
       const lookY = this.playerY + 1.05;
 
       _camDesired.set(
         midX + Math.sin(this.cameraYaw) * Math.cos(chatPitch) * chatDist,
-        Math.max(1.1, lookY + Math.sin(chatPitch) * chatDist + 0.35),
+        Math.max(1.1, lookY + Math.sin(chatPitch) * chatDist + 0.28),
         midZ + Math.cos(this.cameraYaw) * Math.cos(chatPitch) * chatDist
       );
+      if (this.activeInterior) {
+        const rm = this.activeInterior;
+        _camDesired.x = THREE.MathUtils.clamp(_camDesired.x, rm.cx - rm.halfW + 0.45, rm.cx + rm.halfW - 0.45);
+        _camDesired.z = THREE.MathUtils.clamp(_camDesired.z, rm.cz - rm.halfD + 0.45, rm.cz + rm.halfD - 0.45);
+        _camDesired.y = THREE.MathUtils.clamp(_camDesired.y, 1.0, rm.height - 0.4);
+      }
       this.camera.position.lerp(_camDesired, 1 - Math.exp(-9 * dt));
       _camLookTarget.set(midX, lookY, midZ);
       this.camera.lookAt(_camLookTarget);
@@ -1622,22 +1927,24 @@ export class GameEngine {
 
     // Update Continuous Web Audio (Engine, Siren, Rain, Plaza Fountain)
     const speedRatio =
-      this.activeVehicle && !chatPed
+      this.activeVehicle && !uiBlocked
         ? Math.abs(this.activeVehicle.speed) / VEHICLE_TOP_SPEED[this.activeVehicle.kind]
         : 0;
     let fountainProx = 0;
-    for (const fc of this.world.fountainCenters) {
-      const distF = Math.hypot(fc.x - this.playerX, fc.z - this.playerZ);
-      fountainProx = Math.max(fountainProx, Math.max(0, 1 - distF / 22));
+    if (!this.activeInterior) {
+      for (const fc of this.world.fountainCenters) {
+        const distF = Math.hypot(fc.x - this.playerX, fc.z - this.playerZ);
+        fountainProx = Math.max(fountainProx, Math.max(0, 1 - distF / 22));
+      }
     }
     this.sound.updateContinuous(
       dt,
-      Boolean(this.activeVehicle) && !chatPed,
+      Boolean(this.activeVehicle) && !uiBlocked,
       speedRatio,
       isNitroActive,
       this.wantedLevel,
       false,
-      this.rainIntensity,
+      this.activeInterior ? 0 : this.rainIntensity,
       fountainProx
     );
 
@@ -1664,11 +1971,47 @@ export class GameEngine {
     return best;
   }
 
+  private findNearestDoorPortal(maxDist = 2.8): InteriorDoorPortal | null {
+    if (this.activeVehicle || this.activeInterior || this.wasted) return null;
+    let best: InteriorDoorPortal | null = null;
+    let bestDist = maxDist;
+    for (const p of this.interiors.portals) {
+      const d = Math.hypot(p.doorX - this.playerX, p.doorZ - this.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  private isNearInteriorExit(maxDist = 2.3): boolean {
+    if (!this.activeInterior || this.activeVehicle || this.wasted) return false;
+    return (
+      Math.hypot(this.activeInterior.exitX - this.playerX, this.activeInterior.exitZ - this.playerZ) <
+      maxDist
+    );
+  }
+
+  private isNearInteriorCounter(maxDist = 2.8): boolean {
+    if (!this.activeInterior || this.activeVehicle || this.wasted) return false;
+    return (
+      Math.hypot(
+        this.activeInterior.counterX - this.playerX,
+        this.activeInterior.counterZ - this.playerZ
+      ) < maxDist
+    );
+  }
+
   private findNearestBench(maxDist = 2.4): BenchSpot | null {
     if (this.activeVehicle || this.wasted) return null;
+    const pool = this.activeInterior ? this.activeInterior.seats : this.world.benches;
     let best: BenchSpot | null = null;
     let bestDist = maxDist;
-    for (const b of this.world.benches) {
+    for (const b of pool) {
+      if (this.activeInterior && this.activeInterior.seatOccupiedBy.has(b.id)) {
+        continue;
+      }
       const d = Math.hypot(b.x - this.playerX, b.z - this.playerZ);
       if (d < bestDist) {
         bestDist = d;
@@ -1681,8 +2024,12 @@ export class GameEngine {
   private handleSitOrStand(): void {
     if (this.activeBench) {
       const b = this.activeBench;
-      this.playerX = b.x + Math.sin(b.heading) * 0.72;
-      this.playerZ = b.z + Math.cos(b.heading) * 0.72;
+      const stepDist = b.seatKind === 'chair' ? 0.55 : 0.72;
+      this.playerX = b.x + Math.sin(b.heading) * stepDist;
+      this.playerZ = b.z + Math.cos(b.heading) * stepDist;
+      const resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.4);
+      this.playerX = resolved.x;
+      this.playerZ = resolved.z;
       this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
       this.playerVy = 0;
       this.activeBench = null;
@@ -1701,9 +2048,27 @@ export class GameEngine {
       this.playerVy = 0;
       this.playerHeading = nearest.heading;
       this.sound.playSit();
-      this.showToast('جلست على المقعد — تحرّك أو اضغط وقوف للنهوض');
+      this.showToast(
+        nearest.seatKind === 'chair'
+          ? 'جلست على الطاولة — تحرّك أو اضغط وقوف للنهوض'
+          : 'جلست على المقعد — تحرّك أو اضغط وقوف للنهوض'
+      );
       this.emitHud();
     }
+  }
+
+  private findNearestInteriorTalkable(maxDist = 4.2): InteriorActor | null {
+    if (!this.activeInterior || this.activeVehicle || this.wasted) return null;
+    let best: InteriorActor | null = null;
+    let bestDist = maxDist;
+    for (const actor of this.activeInterior.actors) {
+      const d = Math.hypot(actor.x - this.playerX, actor.z - this.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = actor;
+      }
+    }
+    return best;
   }
 
   private findNearestTalkableNpc(maxDist = 4.5): PedActor | null {
@@ -1712,6 +2077,7 @@ export class GameEngine {
     let bestDist = maxDist;
     for (const ped of this.peds) {
       if (ped.knockTimer > 0) continue;
+      if (this.activeInterior && ped.behaviorMode !== 'follow') continue;
       const d = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
       if (d < bestDist) {
         bestDist = d;
@@ -1719,6 +2085,42 @@ export class GameEngine {
       }
     }
     return best;
+  }
+
+  private interiorActorToChatTarget(actor: InteriorActor): NpcChatTarget {
+    const room = this.activeInterior;
+    const stateDesc =
+      actor.kind === 'staff'
+        ? 'موظف يعمل خلف الكاونتر'
+        : actor.state === 'sitting'
+        ? 'زبون يجلس على الطاولة'
+        : actor.state === 'buying'
+        ? 'زبون يشتري من الكاونتر'
+        : 'زبون يتجول في المكان';
+
+    return {
+      id: actor.persona.id,
+      name: actor.persona.name,
+      roleLabel: actor.persona.roleLabel,
+      personality: actor.persona.personality,
+      backstory: actor.persona.backstory,
+      speakingStyle: actor.persona.speakingStyle,
+      voice: actor.persona.voice,
+      voiceStyle: actor.persona.voiceStyle,
+      greeting: actor.persona.greeting,
+      quickPrompts: actor.persona.quickPrompts,
+      scared: actor.scared,
+      behaviorMode: actor.behaviorMode,
+      mood: actor.mood,
+      trust: actor.trust,
+      memoryNote: actor.memoryNote,
+      nearbyCarSummary: '',
+      followersCount: this.peds.filter((p) => p.behaviorMode === 'follow').length,
+      currentActivity: actor.persona.activityEn,
+      currentRoutinePlace: room ? `${room.nameAr} (${room.nameEn})` : '',
+      insideVenueLabel: room ? `${room.nameAr} (${room.nameEn})` : '',
+      customerState: stateDesc,
+    };
   }
 
   private toNpcChatTarget(ped: PedActor | null): NpcChatTarget | null {
@@ -1756,6 +2158,9 @@ export class GameEngine {
       followersCount,
       currentActivity: ped.routineActivityEn || ped.routineActivityAr,
       currentRoutinePlace: ped.routineVenueLabel,
+      insideVenueLabel: this.activeInterior
+        ? `${this.activeInterior.nameAr} (${this.activeInterior.nameEn})`
+        : undefined,
     };
   }
 
@@ -1995,7 +2400,8 @@ export class GameEngine {
       this.crouching = false;
     }
 
-    const maxSpeed = isSprinting ? 11.5 : this.crouching ? 3.5 : 6.8;
+    const boostMult = this.speedBoostTimer > 0 ? 1.32 : 1.0;
+    const maxSpeed = (isSprinting ? 11.5 : this.crouching ? 3.5 : 6.8) * boostMult;
     if (moveLen > 0.08) {
       moveWorldX /= moveLen;
       moveWorldZ /= moveLen;
@@ -2013,26 +2419,44 @@ export class GameEngine {
     this.playerX = resolved.x;
     this.playerZ = resolved.z;
 
-    // Player-on-foot vs all Vehicles (cannot walk through parked cars; moving cars knock/damage player)
-    for (const v of this.vehicles) {
-      const hitV = this.resolvePointAgainstVehicle(this.playerX, this.playerZ, 0.45, v);
-      if (hitV.hit) {
-        this.playerX = hitV.x;
-        this.playerZ = hitV.z;
-        const speedAbs = Math.abs(v.speed);
-        if (speedAbs > 4.5 && v.stunTimer <= 0) {
-          v.stunTimer = 0.75;
-          this.playerX += hitV.nx * 0.9;
-          this.playerZ += hitV.nz * 0.9;
-          this.playerVy = Math.max(this.playerVy, 3.4);
-          this.damagePlayer(Math.min(24, Math.round(speedAbs * 0.9)));
+    if (this.activeInterior) {
+      // Solid separation against indoor staff & customers
+      for (const actor of this.activeInterior.actors) {
+        if (actor.state === 'sitting') continue;
+        const dx = this.playerX - actor.x;
+        const dz = this.playerZ - actor.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = 0.72;
+        if (distSq < minDist * minDist && distSq > 0.0001) {
+          const dist = Math.sqrt(distSq);
+          const overlap = minDist - dist;
+          this.playerX += (dx / dist) * overlap;
+          this.playerZ += (dz / dist) * overlap;
+        }
+      }
+    } else {
+      // Player-on-foot vs all Vehicles (outdoors only)
+      for (const v of this.vehicles) {
+        const hitV = this.resolvePointAgainstVehicle(this.playerX, this.playerZ, 0.45, v);
+        if (hitV.hit) {
+          this.playerX = hitV.x;
+          this.playerZ = hitV.z;
+          const speedAbs = Math.abs(v.speed);
+          if (speedAbs > 4.5 && v.stunTimer <= 0) {
+            v.stunTimer = 0.75;
+            this.playerX += hitV.nx * 0.9;
+            this.playerZ += hitV.nz * 0.9;
+            this.playerVy = Math.max(this.playerVy, 3.4);
+            this.damagePlayer(Math.min(24, Math.round(speedAbs * 0.9)));
+          }
         }
       }
     }
 
-    // Player-on-foot vs Pedestrians (solid character separation)
+    // Player-on-foot vs Pedestrians (skip outdoor peds when indoors unless following!)
     for (const ped of this.peds) {
       if (ped.knockTimer > 0) continue;
+      if (this.activeInterior && ped.behaviorMode !== 'follow') continue;
       const dx = this.playerX - ped.x;
       const dz = this.playerZ - ped.z;
       const distSq = dx * dx + dz * dz;
@@ -2563,10 +2987,15 @@ export class GameEngine {
       }
 
       const distToPlayer = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
-      ped.rig.group.visible = distToPlayer < 105;
+      ped.rig.group.visible = this.activeInterior
+        ? ped.behaviorMode === 'follow'
+        : distToPlayer < 105;
 
       const isWantedNearby =
-        this.wantedLevel > 0 && distToPlayer < 14 && !ped.persona.role.startsWith('police');
+        !this.activeInterior &&
+        this.wantedLevel > 0 &&
+        distToPlayer < 14 &&
+        !ped.persona.role.startsWith('police');
       const isFleeing = ped.scaredTimer > 0 || ped.behaviorMode === 'flee' || isWantedNearby;
       const baseWalk = ped.externalNpc?.walkSpeed ?? 2.05;
       const rainBoost =
@@ -2807,6 +3236,254 @@ export class GameEngine {
     }
   }
 
+  private resolveInteriorCircleCollisions(
+    room: InteriorRoom,
+    x: number,
+    z: number,
+    radius: number
+  ): { x: number; z: number; hit: boolean } {
+    let rx = x;
+    let rz = z;
+    let hit = false;
+
+    const minX = room.cx - room.halfW + 0.35 + radius;
+    const maxX = room.cx + room.halfW - 0.35 - radius;
+    const minZ = room.cz - room.halfD + 0.35 + radius;
+    const maxZ = room.cz + room.halfD - 0.35 - radius;
+
+    if (rx < minX) {
+      rx = minX;
+      hit = true;
+    } else if (rx > maxX) {
+      rx = maxX;
+      hit = true;
+    }
+    if (rz < minZ) {
+      rz = minZ;
+      hit = true;
+    } else if (rz > maxZ) {
+      rz = maxZ;
+      hit = true;
+    }
+
+    for (const c of room.colliders) {
+      const closestX = THREE.MathUtils.clamp(rx, c.minX, c.maxX);
+      const closestZ = THREE.MathUtils.clamp(rz, c.minZ, c.maxZ);
+      const dx = rx - closestX;
+      const dz = rz - closestZ;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < radius * radius) {
+        hit = true;
+        const dist = Math.sqrt(distSq);
+        if (dist > 0.0001) {
+          const overlap = radius - dist;
+          rx += (dx / dist) * overlap;
+          rz += (dz / dist) * overlap;
+        } else {
+          const dLeft = Math.abs(rx - c.minX);
+          const dRight = Math.abs(c.maxX - rx);
+          const dTop = Math.abs(rz - c.minZ);
+          const dBot = Math.abs(c.maxZ - rz);
+          const minD = Math.min(dLeft, dRight, dTop, dBot);
+          if (minD === dLeft) rx = c.minX - radius;
+          else if (minD === dRight) rx = c.maxX + radius;
+          else if (minD === dTop) rz = c.minZ - radius;
+          else rz = c.maxZ + radius;
+        }
+      }
+    }
+
+    return { x: rx, z: rz, hit };
+  }
+
+  private updateInteriorActors(room: InteriorRoom, dt: number): void {
+    const animateActor = (actor: InteriorActor, state: NpcAnimState) => {
+      if (actor.external) {
+        setExternalNpcAnimState(actor.external, state, dt);
+      } else {
+        if (state === 'sit') {
+          actor.procedural.leftLeg.rotation.x = -Math.PI * 0.45;
+          actor.procedural.rightLeg.rotation.x = -Math.PI * 0.45;
+          actor.procedural.leftArm.rotation.x = -0.35;
+          actor.procedural.rightArm.rotation.x = -0.35;
+        } else if (state === 'idle') {
+          actor.procedural.leftLeg.rotation.x *= 0.85;
+          actor.procedural.rightLeg.rotation.x *= 0.85;
+          actor.procedural.leftArm.rotation.x *= 0.85;
+          actor.procedural.rightArm.rotation.x *= 0.85;
+        } else {
+          actor.animTime += dt * (state === 'run' ? 11 : 6.8);
+          const sw = Math.sin(actor.animTime) * 0.5;
+          actor.procedural.leftLeg.rotation.x = sw;
+          actor.procedural.rightLeg.rotation.x = -sw;
+          actor.procedural.leftArm.rotation.x = -sw * 0.65;
+          actor.procedural.rightArm.rotation.x = sw * 0.65;
+        }
+      }
+    };
+
+    for (const actor of room.actors) {
+      if (actor === this.activeChatInteriorActor) {
+        animateActor(actor, actor.state === 'sitting' ? 'sit' : 'idle');
+        continue;
+      }
+
+      if (actor.scaredTimer > 0) {
+        actor.scaredTimer = Math.max(0, actor.scaredTimer - dt);
+        if (actor.scaredTimer <= 0) actor.scared = false;
+      }
+
+      if (actor.kind === 'staff') {
+        const distP = Math.hypot(this.playerX - actor.x, this.playerZ - actor.z);
+        if (distP < 5.5) {
+          const faceP = Math.atan2(this.playerX - actor.x, this.playerZ - actor.z);
+          actor.heading += shortestAngleDiff(actor.heading, faceP) * (1 - Math.exp(-5 * dt));
+        } else {
+          actor.heading += shortestAngleDiff(actor.heading, 0) * (1 - Math.exp(-3 * dt));
+        }
+        actor.mesh.position.set(actor.x - room.cx, room.floorY, actor.z - room.cz);
+        actor.mesh.rotation.y = actor.heading;
+        actor.shadow.position.set(actor.x - room.cx, room.floorY + 0.015, actor.z - room.cz);
+        animateActor(actor, 'idle');
+        continue;
+      }
+
+      // Autonomous Customer Life Loop: walk to counter -> buy -> carry food/coffee -> sit in chair -> leave
+      let anim: NpcAnimState = 'idle';
+
+      if (actor.state === 'to_counter') {
+        const dx = actor.targetX - actor.x;
+        const dz = actor.targetZ - actor.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.45) {
+          actor.state = 'buying';
+          actor.stateTimer = 2.4 + Math.random() * 1.4;
+          actor.heading = Math.PI;
+          anim = 'idle';
+        } else {
+          const step = Math.min(dist, actor.walkSpeed * dt);
+          actor.x += (dx / dist) * step;
+          actor.z += (dz / dist) * step;
+          const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.34);
+          actor.x = res.x;
+          actor.z = res.z;
+          const th = Math.atan2(dx, dz);
+          actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+          anim = 'walk';
+        }
+      } else if (actor.state === 'buying') {
+        actor.heading += shortestAngleDiff(actor.heading, Math.PI) * (1 - Math.exp(-6 * dt));
+        actor.stateTimer -= dt;
+        anim = 'idle';
+        if (actor.stateTimer <= 0) {
+          actor.heldProp.visible = true;
+          const freeSeats = room.seats.filter((s) => !room.seatOccupiedBy.has(s.id));
+          if (freeSeats.length > 0) {
+            const chosen = freeSeats[Math.floor(Math.random() * freeSeats.length)];
+            room.seatOccupiedBy.set(chosen.id, actor.id);
+            actor.assignedSeatId = chosen.id;
+            actor.targetX = chosen.x;
+            actor.targetZ = chosen.z;
+            actor.state = 'to_seat';
+          } else {
+            actor.targetX = room.exitX + (Math.random() - 0.5) * 2.2;
+            actor.targetZ = room.exitZ - 0.8;
+            actor.state = 'to_exit';
+            actor.stateTimer = 2.0;
+          }
+        }
+      } else if (actor.state === 'to_seat') {
+        const seat = room.seats.find((s) => s.id === actor.assignedSeatId);
+        if (!seat) {
+          actor.state = 'to_exit';
+        } else {
+          const dx = seat.x - actor.x;
+          const dz = seat.z - actor.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist < 0.42) {
+            actor.x = seat.x;
+            actor.z = seat.z;
+            actor.y = seat.seatY;
+            actor.heading = seat.heading;
+            actor.state = 'sitting';
+            actor.stateTimer = 11 + Math.random() * 8;
+            anim = 'sit';
+          } else {
+            const step = Math.min(dist, actor.walkSpeed * dt);
+            actor.x += (dx / dist) * step;
+            actor.z += (dz / dist) * step;
+            const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.3);
+            actor.x = res.x;
+            actor.z = res.z;
+            if (res.hit) {
+              actor.x += Math.cos(actor.heading) * 0.9 * dt;
+              actor.z -= Math.sin(actor.heading) * 0.9 * dt;
+            }
+            const th = Math.atan2(dx, dz);
+            actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+            anim = 'walk';
+          }
+        }
+      } else if (actor.state === 'sitting') {
+        const seat = room.seats.find((s) => s.id === actor.assignedSeatId);
+        if (seat) {
+          actor.x = seat.x;
+          actor.z = seat.z;
+          actor.y = seat.seatY;
+          actor.heading = seat.heading;
+        }
+        anim = 'sit';
+        actor.stateTimer -= dt;
+        if (actor.stateTimer <= 0) {
+          if (actor.assignedSeatId) {
+            room.seatOccupiedBy.delete(actor.assignedSeatId);
+            actor.assignedSeatId = null;
+          }
+          if (seat) {
+            actor.x = seat.x - Math.sin(seat.heading) * 0.45;
+            actor.z = seat.z - Math.cos(seat.heading) * 0.45;
+          }
+          actor.y = room.floorY;
+          actor.targetX = room.exitX + (Math.random() - 0.5) * 2.5;
+          actor.targetZ = room.exitZ - 0.8;
+          actor.state = 'to_exit';
+          actor.stateTimer = 2.0;
+        }
+      } else if (actor.state === 'to_exit') {
+        const dx = actor.targetX - actor.x;
+        const dz = actor.targetZ - actor.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.6) {
+          anim = 'idle';
+          actor.stateTimer -= dt;
+          if (actor.stateTimer <= 0) {
+            actor.heldProp.visible = false;
+            const qp = room.queuePoints[Math.floor(Math.random() * room.queuePoints.length)];
+            actor.targetX = qp.x;
+            actor.targetZ = qp.z;
+            actor.state = 'to_counter';
+          }
+        } else {
+          const step = Math.min(dist, actor.walkSpeed * dt);
+          actor.x += (dx / dist) * step;
+          actor.z += (dz / dist) * step;
+          const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.34);
+          actor.x = res.x;
+          actor.z = res.z;
+          const th = Math.atan2(dx, dz);
+          actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+          anim = 'walk';
+        }
+      }
+
+      actor.mesh.position.set(actor.x - room.cx, actor.y, actor.z - room.cz);
+      actor.mesh.rotation.y = actor.heading;
+      actor.shadow.position.set(actor.x - room.cx, room.floorY + 0.015, actor.z - room.cz);
+      actor.shadow.visible = actor.state !== 'sitting';
+      animateActor(actor, anim);
+    }
+  }
+
   private updateCollectibles(dt: number): void {
     const t = this.clock.elapsedTime;
     for (const item of this.collectibles) {
@@ -2900,6 +3577,12 @@ export class GameEngine {
   private respawnPlayer(): void {
     this.wasted = false;
     this.activeBench = null;
+    this.activeShopMenu = null;
+    if (this.activeInterior) {
+      this.activeInterior.group.visible = false;
+      this.activeInterior = null;
+      this.scene.fog = this.savedFog;
+    }
     this.health = this.maxHealth;
     if (this.activeVehicle) {
       const v = this.activeVehicle;
@@ -3028,6 +3711,14 @@ export class GameEngine {
     z: number,
     radius: number
   ): { x: number; z: number; hit: boolean } {
+    if (
+      this.activeInterior &&
+      Math.abs(x - this.activeInterior.cx) < this.activeInterior.halfW + 4 &&
+      Math.abs(z - this.activeInterior.cz) < this.activeInterior.halfD + 4
+    ) {
+      return this.resolveInteriorCircleCollisions(this.activeInterior, x, z, radius);
+    }
+
     let rx = x;
     let rz = z;
     let hit = false;
@@ -3103,6 +3794,13 @@ export class GameEngine {
   }
 
   private getGroundHeight(x: number, z: number): number {
+    if (
+      this.activeInterior &&
+      Math.abs(x - this.activeInterior.cx) < this.activeInterior.halfW + 3 &&
+      Math.abs(z - this.activeInterior.cz) < this.activeInterior.halfD + 3
+    ) {
+      return this.activeInterior.floorY;
+    }
     // Check stunt ramps
     for (const r of this.world.ramps) {
       const dx = x - r.x;
@@ -3173,26 +3871,50 @@ export class GameEngine {
       this.cameraYaw += diff * (1 - Math.exp(-2.6 * dt));
     }
 
-    const modeDist: Record<CameraMode, number> = {
-      chase: this.activeVehicle ? 8.8 : 5.8,
-      far: this.activeVehicle ? 13.5 : 8.5,
-      cinematic: this.activeVehicle ? 11.2 : 7.0,
-    };
+    const modeDist: Record<CameraMode, number> = this.activeInterior
+      ? {
+          chase: 3.55,
+          far: 4.5,
+          cinematic: 4.0,
+        }
+      : {
+          chase: this.activeVehicle ? 8.8 : 5.8,
+          far: this.activeVehicle ? 13.5 : 8.5,
+          cinematic: this.activeVehicle ? 11.2 : 7.0,
+        };
     const dist = modeDist[this.cameraMode];
     const targetY =
       this.playerY +
       (this.activeVehicle ? 1.55 : this.activeBench ? 1.15 : this.crouching ? 1.08 : 1.45);
-    const pitch = this.cameraMode === 'cinematic' ? Math.max(0.2, this.cameraPitch * 0.85) : this.cameraPitch;
+    const rawPitch = this.activeInterior
+      ? THREE.MathUtils.clamp(this.cameraPitch, 0.1, 0.55)
+      : this.cameraPitch;
+    const pitch = this.cameraMode === 'cinematic' ? Math.max(0.2, rawPitch * 0.85) : rawPitch;
 
     const camOffsetX = Math.sin(this.cameraYaw) * Math.cos(pitch) * dist;
-    const camOffsetY = Math.sin(pitch) * dist + 0.9;
+    const camOffsetY = Math.sin(pitch) * dist + (this.activeInterior ? 0.55 : 0.9);
     const camOffsetZ = Math.cos(this.cameraYaw) * Math.cos(pitch) * dist;
 
     _camDesired.set(
       this.playerX + camOffsetX,
-      Math.max(1.2, targetY + camOffsetY),
+      Math.max(1.15, targetY + camOffsetY),
       this.playerZ + camOffsetZ
     );
+
+    if (this.activeInterior) {
+      const rm = this.activeInterior;
+      _camDesired.x = THREE.MathUtils.clamp(
+        _camDesired.x,
+        rm.cx - rm.halfW + 0.48,
+        rm.cx + rm.halfW - 0.48
+      );
+      _camDesired.z = THREE.MathUtils.clamp(
+        _camDesired.z,
+        rm.cz - rm.halfD + 0.48,
+        rm.cz + rm.halfD - 0.48
+      );
+      _camDesired.y = THREE.MathUtils.clamp(_camDesired.y, 1.1, rm.height - 0.42);
+    }
 
     const damping = 1 - Math.exp(-10 * dt);
     this.camera.position.lerp(_camDesired, damping);
@@ -3429,8 +4151,8 @@ export class GameEngine {
       this.vehicleHeadlight.intensity = 0;
     }
 
-    // 4. Rain Streaks & Ground Splashes around Player
-    const showRain = this.rainIntensity > 0.03;
+    // 4. Rain Streaks & Ground Splashes around Player (hidden indoors)
+    const showRain = !this.activeInterior && this.rainIntensity > 0.03;
     this.rainLines.visible = showRain;
     this.splashPoints.visible = showRain;
     if (showRain) {
@@ -3519,12 +4241,40 @@ export class GameEngine {
   }
 
   private emitHud(): void {
-    const nearby = this.activeVehicle ? null : this.findNearestVehicle(4.4);
+    const nearby = this.activeVehicle || this.activeInterior ? null : this.findNearestVehicle(4.4);
+    const nearbyPortal = this.activeVehicle || this.activeInterior ? null : this.findNearestDoorPortal(2.8);
+    const canExitBuilding = this.isNearInteriorExit(2.4);
+    const canUseCounter = this.isNearInteriorCounter(2.8);
     const nearbyBench = this.activeVehicle || this.activeBench ? null : this.findNearestBench(2.4);
-    const nearbyPed =
-      this.activeVehicle || this.activeChatPed
-        ? null
-        : this.findNearestTalkableNpc(4.5);
+
+    let nearbyNpcTarget: NpcChatTarget | null = null;
+    if (!this.activeVehicle && !this.activeChatPed && !this.activeChatInteriorActor) {
+      if (this.activeInterior) {
+        const actor = this.findNearestInteriorTalkable(4.2);
+        const folPed = this.findNearestTalkableNpc(4.2);
+        const distA = actor ? Math.hypot(actor.x - this.playerX, actor.z - this.playerZ) : Infinity;
+        const distP = folPed ? Math.hypot(folPed.x - this.playerX, folPed.z - this.playerZ) : Infinity;
+        if (actor && distA <= distP) {
+          nearbyNpcTarget = this.interiorActorToChatTarget(actor);
+        } else if (folPed) {
+          nearbyNpcTarget = this.toNpcChatTarget(folPed);
+        }
+      } else {
+        nearbyNpcTarget = this.toNpcChatTarget(this.findNearestTalkableNpc(4.5));
+      }
+    }
+
+    const activeChatTarget = this.activeChatInteriorActor
+      ? this.interiorActorToChatTarget(this.activeChatInteriorActor)
+      : this.toNpcChatTarget(this.activeChatPed);
+
+    const counterLabelMap: Record<InteriorRoom['kind'], string> = {
+      restaurant: 'قائمة الطعام والشراء',
+      cafe: 'قائمة القهوة والشراء',
+      hospital: 'الصيدلية والعلاج',
+      police_hq: 'خدمات مركز الشرطة',
+    };
+
     const minimapEntities: MinimapEntity[] = [];
 
     for (const v of this.vehicles) {
@@ -3571,6 +4321,11 @@ export class GameEngine {
           .map((p) => p.persona.name)
       : [];
 
+    const minimapPlayerX =
+      this.activeInterior && this.activePortalOutPos ? this.activePortalOutPos.x : this.playerX;
+    const minimapPlayerZ =
+      this.activeInterior && this.activePortalOutPos ? this.activePortalOutPos.z : this.playerZ;
+
     this.onHudUpdate({
       assetsReady: this.assetsReady,
       loadingProgress: this.loadingProgress,
@@ -3581,10 +4336,20 @@ export class GameEngine {
       canEnterVehicle: Boolean(nearby),
       nearbyVehicleLabel: nearby ? VEHICLE_LABELS[nearby.kind] : '',
       currentVehicleLabel: this.activeVehicle ? VEHICLE_LABELS[this.activeVehicle.kind] : '',
+      canEnterBuilding: Boolean(nearbyPortal),
+      nearbyBuildingLabel: nearbyPortal ? nearbyPortal.nameAr : '',
+      inInterior: Boolean(this.activeInterior),
+      activeInteriorId: this.activeInterior ? this.activeInterior.venueId : null,
+      activeInteriorLabel: this.activeInterior ? `${this.activeInterior.nameAr} · ${this.activeInterior.nameEn}` : '',
+      canExitBuilding,
+      canUseCounter,
+      counterPromptLabel: this.activeInterior ? counterLabelMap[this.activeInterior.kind] : '',
+      shopMenu: this.activeShopMenu,
+      speedBoostActive: this.speedBoostTimer > 0,
       canSitBench: Boolean(nearbyBench),
       isSitting: Boolean(this.activeBench),
-      nearbyNpc: this.toNpcChatTarget(nearbyPed),
-      activeNpcChat: this.toNpcChatTarget(this.activeChatPed),
+      nearbyNpc: nearbyNpcTarget,
+      activeNpcChat: activeChatTarget,
       followersNames,
       passengersNames,
       health: Math.round(this.health),
@@ -3595,10 +4360,12 @@ export class GameEngine {
       nitro: Math.round(this.nitro),
       stuntsCompleted: this.stuntsCompleted,
       missionsCompleted: this.missionsCompleted,
-      districtName: this.world.getDistrictName(this.playerX, this.playerZ),
+      districtName: this.activeInterior
+        ? `${this.activeInterior.nameAr} · ${this.activeInterior.nameEn}`
+        : this.world.getDistrictName(this.playerX, this.playerZ),
       toastMessage: this.toastMessage,
-      playerX: this.playerX,
-      playerZ: this.playerZ,
+      playerX: minimapPlayerX,
+      playerZ: minimapPlayerZ,
       playerHeading: this.playerHeading,
       cameraYaw: this.cameraYaw,
       minimapEntities,
@@ -3642,6 +4409,7 @@ export class GameEngine {
     this.vehicles.forEach((v) => v.driverNpc?.dispose());
     this.vehicleDisposables.forEach((d) => d.dispose());
     clearExternalVehicleCache();
+    this.interiors.dispose();
     this.world.dispose();
     this.sound.dispose();
 

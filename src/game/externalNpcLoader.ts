@@ -17,10 +17,13 @@ export type NpcRole =
   | 'elder_man'
   | 'elder_woman'
   | 'doctor'
+  | 'nurse'
   | 'chef'
+  | 'barista'
+  | 'cashier'
   | 'dj';
 
-export type NpcAnimState = 'idle' | 'walk' | 'run' | 'drive';
+export type NpcAnimState = 'idle' | 'walk' | 'run' | 'drive' | 'sit';
 
 export interface ExternalNpcInstance {
   root: THREE.Group;
@@ -40,6 +43,7 @@ interface NpcTemplate {
     walk: THREE.AnimationClip;
     run: THREE.AnimationClip;
     drive: THREE.AnimationClip;
+    sit: THREE.AnimationClip;
   };
 }
 
@@ -176,6 +180,104 @@ function buildSeatedDrivingClip(
   return new THREE.AnimationClip('drive', 1.0, tracks);
 }
 
+/**
+ * Solves a relaxed seated cafe/dining chair posture (bent hips/knees + hands near lap/table).
+ */
+function buildSeatedChairClip(
+  model: THREE.Object3D,
+  idleClip: THREE.AnimationClip
+): THREE.AnimationClip {
+  const boneNames = [
+    'Hips',
+    'Spine',
+    'Spine1',
+    'Spine2',
+    'Head',
+    'LeftArm',
+    'LeftForeArm',
+    'RightArm',
+    'RightForeArm',
+    'LeftUpLeg',
+    'LeftLeg',
+    'RightUpLeg',
+    'RightLeg',
+  ];
+
+  const boneMap = new Map<string, THREE.Object3D>();
+  model.traverse((obj) => {
+    if (boneNames.includes(obj.name)) {
+      boneMap.set(obj.name, obj);
+    }
+  });
+
+  const savedQuats = new Map<string, THREE.Quaternion>();
+  for (const name of boneNames) {
+    const bone = boneMap.get(name);
+    if (!bone) continue;
+    savedQuats.set(name, bone.quaternion.clone());
+
+    const track = idleClip.tracks.find((t) => t.name === `${name}.quaternion`);
+    if (track && track.values.length >= 4) {
+      bone.quaternion.set(
+        track.values[0],
+        track.values[1],
+        track.values[2],
+        track.values[3]
+      );
+    }
+  }
+  model.updateMatrixWorld(true);
+
+  const applyWorldDelta = (name: string, euler: [number, number, number]) => {
+    const bone = boneMap.get(name);
+    if (!bone || !bone.parent) return;
+    model.updateMatrixWorld(true);
+    const parentWorldQ = new THREE.Quaternion();
+    bone.parent.getWorldQuaternion(parentWorldQ);
+    const boneWorldQ = new THREE.Quaternion();
+    bone.getWorldQuaternion(boneWorldQ);
+    const deltaQ = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(euler[0], euler[1], euler[2], 'XYZ')
+    );
+    const targetWorldQ = deltaQ.multiply(boneWorldQ);
+    bone.quaternion.copy(parentWorldQ).invert().multiply(targetWorldQ);
+    model.updateMatrixWorld(true);
+  };
+
+  applyWorldDelta('Spine', [-0.08, 0, 0]);
+  applyWorldDelta('Head', [0.06, 0, 0]);
+  applyWorldDelta('LeftUpLeg', [-1.48, 0.08, 0]);
+  applyWorldDelta('LeftLeg', [1.46, 0, 0]);
+  applyWorldDelta('RightUpLeg', [-1.48, -0.08, 0]);
+  applyWorldDelta('RightLeg', [1.46, 0, 0]);
+  applyWorldDelta('LeftArm', [-0.38, 0.14, 0.12]);
+  applyWorldDelta('LeftForeArm', [-0.62, 0.08, 0]);
+  applyWorldDelta('RightArm', [-0.38, -0.14, -0.12]);
+  applyWorldDelta('RightForeArm', [-0.62, -0.08, 0]);
+
+  const tracks: THREE.KeyframeTrack[] = [];
+  for (const name of boneNames) {
+    const bone = boneMap.get(name);
+    if (!bone) continue;
+    const q = bone.quaternion;
+    tracks.push(
+      new THREE.QuaternionKeyframeTrack(
+        `${name}.quaternion`,
+        [0, 1],
+        [q.x, q.y, q.z, q.w, q.x, q.y, q.z, q.w]
+      )
+    );
+  }
+
+  for (const [name, q] of savedQuats.entries()) {
+    const bone = boneMap.get(name);
+    if (bone) bone.quaternion.copy(q);
+  }
+  model.updateMatrixWorld(true);
+
+  return new THREE.AnimationClip('sit', 1.0, tracks);
+}
+
 async function buildTemplate(
   rig: NpcBaseRig,
   maxAnisotropy: number
@@ -239,6 +341,7 @@ async function buildTemplate(
   const walkClip = sanitizeInPlaceClip(walkG.animations[0], 'walk');
   const runClip = sanitizeInPlaceClip(runG.animations[0], 'run');
   const driveClip = buildSeatedDrivingClip(model, idleClip);
+  const sitClip = buildSeatedChairClip(model, idleClip);
 
   return {
     rig,
@@ -249,6 +352,7 @@ async function buildTemplate(
       walk: walkClip,
       run: runClip,
       drive: driveClip,
+      sit: sitClip,
     },
   };
 }
@@ -389,6 +493,24 @@ function getRoleConfig(
         },
       };
 
+    case 'nurse':
+      return {
+        baseRig: 'feminine',
+        heightFactor: 0.98,
+        timeScale: 1.02,
+        walkSpeed: 2.05,
+        wardrobe: {
+          isFeminine: true,
+          shirtColor: 0x0ea5e9,
+          shirtStrength: 0.93,
+          pantsColor: 0x0369a1,
+          pantsStrength: 0.9,
+          shoeColor: 0xf8fafc,
+          shoeStrength: 0.88,
+          accessory: 'none',
+        },
+      };
+
     case 'chef':
       return {
         baseRig: variant % 2 === 1 ? 'feminine' : 'masculine',
@@ -403,6 +525,42 @@ function getRoleConfig(
           pantsStrength: 0.9,
           shoeColor: 0x111827,
           shoeStrength: 0.88,
+          accessory: 'none',
+        },
+      };
+
+    case 'barista':
+      return {
+        baseRig: variant % 2 === 1 ? 'feminine' : 'masculine',
+        heightFactor: 0.98,
+        timeScale: 1.04,
+        walkSpeed: 2.04,
+        wardrobe: {
+          isFeminine: variant % 2 === 1,
+          shirtColor: 0x78350f,
+          shirtStrength: 0.92,
+          pantsColor: 0x1c1917,
+          pantsStrength: 0.9,
+          shoeColor: 0x292524,
+          shoeStrength: 0.86,
+          accessory: 'none',
+        },
+      };
+
+    case 'cashier':
+      return {
+        baseRig: variant % 2 === 1 ? 'feminine' : 'masculine',
+        heightFactor: 0.99,
+        timeScale: 1.0,
+        walkSpeed: 2.0,
+        wardrobe: {
+          isFeminine: variant % 2 === 1,
+          shirtColor: 0xc2410c,
+          shirtStrength: 0.92,
+          pantsColor: 0x1e293b,
+          pantsStrength: 0.9,
+          shoeColor: 0x111827,
+          shoeStrength: 0.86,
           accessory: 'none',
         },
       };
@@ -496,6 +654,7 @@ export async function spawnExternalNpcInstance(
     walk: mixer.clipAction(template.clips.walk),
     run: mixer.clipAction(template.clips.run),
     drive: mixer.clipAction(template.clips.drive),
+    sit: mixer.clipAction(template.clips.sit),
   };
 
   // Measure height in standing idle pose so feet sit flush at y = 0

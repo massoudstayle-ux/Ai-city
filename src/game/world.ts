@@ -1292,7 +1292,13 @@ export function buildCityWorld(
     { id: 'blvd-e1', x: 7.4, y: 0.144, z: 15.5, heading: -Math.PI / 2, seatY: 0.425 },
     { id: 'blvd-e2', x: 7.4, y: 0.144, z: 24.5, heading: -Math.PI / 2, seatY: 0.425 },
     { id: 'blvd-w1', x: -7.4, y: 0.144, z: 15.5, heading: Math.PI / 2, seatY: 0.425 },
-    { id: 'blvd-w2', x: -7.4, y: 0.144, z: 24.5, heading: Math.PI / 2, seatY: 0.425 }
+    { id: 'blvd-w2', x: -7.4, y: 0.144, z: 24.5, heading: Math.PI / 2, seatY: 0.425 },
+    // Outdoor patio seating by cafes & restaurants
+    { id: 'patio-cafe-main-1', x: 14.2, y: 0.16, z: 65.4, heading: 0, seatY: 0.425 },
+    { id: 'patio-cafe-main-2', x: 23.0, y: 0.16, z: 65.6, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-rest-main-1', x: -24.6, y: 0.16, z: 66.6, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-rest-diner-1', x: 62.4, y: 0.16, z: -13.6, heading: 0, seatY: 0.425 },
+    { id: 'patio-cafe-beach-1', x: -60.0, y: 0.16, z: 26.0, heading: Math.PI, seatY: 0.425 }
   );
 
   // 6. Realistic Multi-Frond Palm Trees (InstancedMesh)

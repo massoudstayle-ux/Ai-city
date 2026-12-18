@@ -5,6 +5,7 @@ import {
   Flame,
   Footprints,
   Hand,
+  LogOut,
   Megaphone,
   MessageCircle,
   ArrowUp,
@@ -12,12 +13,18 @@ import {
   Gauge,
   OctagonX,
   Armchair,
+  ShoppingBag,
 } from 'lucide-react';
 
 interface ActionButtonsProps {
   inVehicle: boolean;
   canEnterVehicle: boolean;
   nearbyVehicleLabel: string;
+  canEnterBuilding: boolean;
+  nearbyBuildingLabel: string;
+  canExitBuilding: boolean;
+  canUseCounter: boolean;
+  counterPromptLabel: string;
   canSitBench: boolean;
   isSitting: boolean;
   nearbyNpcName: string;
@@ -28,6 +35,8 @@ interface ActionButtonsProps {
   onJump: () => void;
   onAttack: () => void;
   onEnterExit: () => void;
+  onEnterExitBuilding: () => void;
+  onOpenCounter: () => void;
   onSitBench: () => void;
   onTalkNpc: () => void;
   onGasChange: (pressed: boolean) => void;
@@ -40,6 +49,11 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({
   inVehicle,
   canEnterVehicle,
   nearbyVehicleLabel,
+  canEnterBuilding,
+  nearbyBuildingLabel,
+  canExitBuilding,
+  canUseCounter,
+  counterPromptLabel,
   canSitBench,
   isSitting,
   nearbyNpcName,
@@ -50,6 +64,8 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({
   onJump,
   onAttack,
   onEnterExit,
+  onEnterExitBuilding,
+  onOpenCounter,
   onSitBench,
   onTalkNpc,
   onGasChange,
@@ -156,8 +172,56 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({
       className="landscape-action-stack touch-none-strict flex flex-col items-end gap-2.5"
     >
       {/* Contextual Row: Wrapped horizontally so multiple prompts never push buttons off-screen */}
-      {(canEnterVehicle || canSitBench || isSitting || nearbyNpcName) && (
-        <div className="flex max-w-[60vw] flex-wrap items-center justify-end gap-1.5">
+      {(canEnterVehicle ||
+        canEnterBuilding ||
+        canUseCounter ||
+        canExitBuilding ||
+        canSitBench ||
+        isSitting ||
+        nearbyNpcName) && (
+        <div className="flex max-w-[64vw] flex-wrap items-center justify-end gap-1.5">
+          {canEnterBuilding && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onEnterExitBuilding();
+              }}
+              className="landscape-ctx-btn flex h-11 items-center gap-1.5 rounded-full border-2 border-emerald-400 bg-emerald-500 px-3.5 text-xs font-extrabold text-slate-950 shadow-xl active:scale-95 transition-transform whitespace-nowrap"
+            >
+              <DoorOpen className="h-4 w-4 shrink-0" />
+              <span>دخول {nearbyBuildingLabel}</span>
+            </button>
+          )}
+
+          {canUseCounter && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onOpenCounter();
+              }}
+              className="landscape-ctx-btn flex h-11 items-center gap-1.5 rounded-full border-2 border-emerald-400 bg-emerald-500 px-3.5 text-xs font-extrabold text-slate-950 shadow-xl active:scale-95 transition-transform whitespace-nowrap"
+            >
+              <ShoppingBag className="h-4 w-4 shrink-0" />
+              <span>{counterPromptLabel || 'القائمة والخدمات'}</span>
+            </button>
+          )}
+
+          {canExitBuilding && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onEnterExitBuilding();
+              }}
+              className="landscape-ctx-btn flex h-11 items-center gap-1.5 rounded-full border-2 border-amber-400 bg-amber-500 px-3.5 text-xs font-extrabold text-slate-950 shadow-xl active:scale-95 transition-transform whitespace-nowrap"
+            >
+              <LogOut className="h-4 w-4 shrink-0" />
+              <span>خروج للشارع</span>
+            </button>
+          )}
+
           {canEnterVehicle && (
             <button
               type="button"

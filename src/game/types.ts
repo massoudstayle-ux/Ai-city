@@ -13,6 +13,31 @@ export interface BenchSpot {
   z: number;
   heading: number;
   seatY: number;
+  interiorId?: string;
+  seatKind?: 'bench' | 'chair';
+}
+
+export interface VenueShopItem {
+  id: string;
+  nameAr: string;
+  descAr: string;
+  price: number;
+  category: 'food' | 'drink' | 'medical' | 'police';
+  healAmount?: number;
+  maxHealthBoost?: number;
+  nitroAmount?: number;
+  speedBoostSeconds?: number;
+  clearWanted?: boolean;
+}
+
+export interface VenueShopMenu {
+  venueId: string;
+  venueKind: 'hospital' | 'police_hq' | 'restaurant' | 'cafe';
+  titleAr: string;
+  subtitleAr: string;
+  staffName: string;
+  staffRoleAr: string;
+  items: VenueShopItem[];
 }
 
 export interface BuildingCollider {
@@ -136,6 +161,8 @@ export interface NpcChatTarget {
   followersCount: number;
   currentActivity?: string;
   currentRoutinePlace?: string;
+  insideVenueLabel?: string;
+  customerState?: string;
 }
 
 export interface GameHudState {
@@ -148,6 +175,16 @@ export interface GameHudState {
   canEnterVehicle: boolean;
   nearbyVehicleLabel: string;
   currentVehicleLabel: string;
+  canEnterBuilding: boolean;
+  nearbyBuildingLabel: string;
+  inInterior: boolean;
+  activeInteriorId: string | null;
+  activeInteriorLabel: string;
+  canExitBuilding: boolean;
+  canUseCounter: boolean;
+  counterPromptLabel: string;
+  shopMenu: VenueShopMenu | null;
+  speedBoostActive: boolean;
   canSitBench: boolean;
   isSitting: boolean;
   nearbyNpc: NpcChatTarget | null;
