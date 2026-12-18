@@ -101,7 +101,7 @@ const NPC_REPLY_SCHEMA = {
   properties: {
     replyText: {
       type: 'string',
-      description: '1 to 2 short natural spoken English sentences, plain text only.',
+      description: '1 short natural spoken English sentence (4-14 words max), plain text only.',
     },
     action: {
       type: 'string',
@@ -626,10 +626,10 @@ async function startServer(): Promise<void> {
       memoryNote ? `- Memory of player: ${memoryNote}` : '',
       isScared ? `- Note: The player startled you recently.` : '',
       `CRITICAL Natural Conversation Rules:`,
-      `1. NEVER introduce yourself with your name, job title, or give a tour-guide pitch about the city on your first response unless the player explicitly asks "What's your name?" or "What do you do?".`,
-      `2. Respond like a normal, real person caught in the middle of your actual day (rushing late to work, worried about a sick mom, tired from a long shift, carrying groceries home, or making casual friendly small talk).`,
-      `3. Keep replyText to 1 or 2 short, natural spoken English sentences—plain spoken words only (no emojis, no asterisks, no markdown).`,
-      `4. Understand both English and Arabic input naturally!`,
+      `1. NEVER introduce yourself with your name, job title, or give a city tour unless the player explicitly asks "What is your name?" or "What do you do?".`,
+      `2. Keep replyText VERY SHORT and casual like real everyday street speech (ONE short sentence, 4-14 words). Examples for casual greetings: "Hey! Doing good, you?", "Hi! Pretty rushed today—late for work.", "Hey, hanging in there. Long shift."`,
+      `3. Only mention your personal situation (sick mom, late for work, tired shift, etc.) naturally if it fits what the player asked, never as a long monologue.`,
+      `4. Plain spoken words only (no emojis, no asterisks, no markdown). Understand both English and Arabic input naturally!`,
       `Choosing physical "action":`,
       `- "flee": if threatened, intimidated, shouted at aggressively, or robbed (police may use "warn_police").`,
       `- "follow": WHENEVER the player asks you to come/walk/ride with them ("follow me", "come with me", "تعال معي", "امشي معي", "رافقني") and trust >= -25 (unless police & wantedLevel > 0).`,
@@ -648,8 +648,8 @@ async function startServer(): Promise<void> {
       .join('\n');
     const latestPlayerText = contents[contents.length - 1]?.parts.map((p) => p.text).join(' ') || playerMessage;
     const interactionInput = historyLines
-      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nRespond naturally as ${npcName} with JSON matching the schema.`
-      : `Player just said: "${latestPlayerText}"\nRespond naturally as ${npcName} (do NOT self-introduce unless asked) with JSON matching the schema.`;
+      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nReply in ONE short casual sentence as ${npcName} with JSON matching the schema.`
+      : `Player just said: "${latestPlayerText}"\nReply in ONE short casual sentence as ${npcName} (no self-introduction) with JSON matching the schema.`;
 
     try {
       let interaction;

@@ -32,7 +32,13 @@ import {
   setExternalNpcAnimState,
   spawnExternalNpcInstance,
 } from './externalNpcLoader';
-import { NpcPersona, createNpcPersona, getRoutineScheduleForPhase } from './npcPersonas';
+import {
+  NpcPersona,
+  createNpcPersona,
+  getFamilyBanter,
+  getNpcRelation,
+  getRoutineScheduleForPhase,
+} from './npcPersonas';
 import { createContactShadowTexture } from './textures';
 import {
   upgradeVehicleWithExternalGlb,
@@ -139,6 +145,18 @@ interface PedActor {
   ridingState: 'none' | 'boarding' | 'seated';
   boardingTimer: number;
   seatIndex: number;
+  socialState: 'none' | 'chatting' | 'arguing' | 'fighting';
+  socialPartner: PedActor | null;
+  socialTimer: number;
+  socialCooldown: number;
+  socialLineTimer: number;
+  socialSwingPhase: number;
+  socialBubbleSprite: THREE.Sprite;
+  socialBubbleMat: THREE.SpriteMaterial;
+  socialBubbleTex: THREE.CanvasTexture;
+  socialBubbleCanvas: HTMLCanvasElement;
+  socialBubbleText: string;
+  socialBubbleTimer: number;
 }
 
 interface CollectibleActor {
@@ -904,6 +922,22 @@ export class GameEngine {
       rig.group.position.set(x, 0.14, z);
       this.scene.add(rig.group);
 
+      const bubbleCanvas = document.createElement('canvas');
+      bubbleCanvas.width = 320;
+      bubbleCanvas.height = 72;
+      const bubbleTex = new THREE.CanvasTexture(bubbleCanvas);
+      bubbleTex.colorSpace = THREE.SRGBColorSpace;
+      const bubbleMat = new THREE.SpriteMaterial({
+        map: bubbleTex,
+        transparent: true,
+        depthWrite: false,
+      });
+      const bubbleSprite = new THREE.Sprite(bubbleMat);
+      bubbleSprite.position.set(0, 2.18, 0);
+      bubbleSprite.scale.set(1.9, 0.43, 1);
+      bubbleSprite.visible = false;
+      rig.group.add(bubbleSprite);
+
       const role = roles[i % roles.length];
       const pedActor: PedActor = {
         index: i,
@@ -950,6 +984,18 @@ export class GameEngine {
         ridingState: 'none',
         boardingTimer: 0,
         seatIndex: 0,
+        socialState: 'none',
+        socialPartner: null,
+        socialTimer: 0,
+        socialCooldown: 4 + (i % 5) * 2.2,
+        socialLineTimer: 0,
+        socialSwingPhase: 0,
+        socialBubbleSprite: bubbleSprite,
+        socialBubbleMat: bubbleMat,
+        socialBubbleTex: bubbleTex,
+        socialBubbleCanvas: bubbleCanvas,
+        socialBubbleText: '',
+        socialBubbleTimer: 0,
       };
       this.assignPedRoutine(pedActor, initialPhase, 0);
       this.peds.push(pedActor);
@@ -1395,12 +1441,21 @@ export class GameEngine {
         this.activeChatPed = null;
         this.activeChatInteriorActor = actor;
         this.activeShopMenu = null;
-        this.activeBench = null;
         if (actor.state !== 'sitting') {
           actor.heading = Math.atan2(this.playerX - actor.x, this.playerZ - actor.z);
           actor.mesh.rotation.y = actor.heading;
         }
-        this.playerHeading = Math.atan2(actor.x - this.playerX, actor.z - this.playerZ);
+        const lookAng = Math.atan2(actor.x - this.playerX, actor.z - this.playerZ);
+        if (this.activeBench) {
+          const delta = THREE.MathUtils.clamp(
+            shortestAngleDiff(this.activeBench.heading, lookAng),
+            -0.32,
+            0.32
+          );
+          this.playerHeading = this.activeBench.heading + delta;
+        } else {
+          this.playerHeading = lookAng;
+        }
         this.playerHero.group.rotation.y = this.playerHeading;
         this.input.moveX = 0;
         this.input.moveY = 0;
@@ -1419,15 +1474,25 @@ export class GameEngine {
       this.activeChatPed.inConversation = false;
     }
 
+    this.clearPedSocial(target);
     this.activeChatInteriorActor = null;
     this.activeShopMenu = null;
     this.activeChatPed = target;
-    this.activeBench = null;
     target.inConversation = true;
     target.heading = Math.atan2(this.playerX - target.x, this.playerZ - target.z);
     target.rig.group.rotation.y = target.heading;
 
-    this.playerHeading = Math.atan2(target.x - this.playerX, target.z - this.playerZ);
+    const lookTargetAng = Math.atan2(target.x - this.playerX, target.z - this.playerZ);
+    if (this.activeBench) {
+      const delta = THREE.MathUtils.clamp(
+        shortestAngleDiff(this.activeBench.heading, lookTargetAng),
+        -0.32,
+        0.32
+      );
+      this.playerHeading = this.activeBench.heading + delta;
+    } else {
+      this.playerHeading = lookTargetAng;
+    }
     this.playerHero.group.rotation.y = this.playerHeading;
 
     this.input.moveX = 0;
@@ -1792,7 +1857,8 @@ export class GameEngine {
     const uiBlocked = Boolean(chatPed || chatActor || this.activeShopMenu);
 
     if (chatPed) {
-      this.playerHero.setMotionState('idle', dt);
+      this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+      this.playerHero.setMotionState(this.activeBench ? 'sit' : 'idle', dt);
       if (chatPed.inConversation) {
         if (chatPed.externalNpc) {
           setExternalNpcAnimState(chatPed.externalNpc, 'idle', dt);
@@ -1803,10 +1869,15 @@ export class GameEngine {
       }
 
       const playerLookAngle = Math.atan2(chatPed.x - this.playerX, chatPed.z - this.playerZ);
-      this.playerHeading += shortestAngleDiff(this.playerHeading, playerLookAngle) * (1 - Math.exp(-10 * dt));
+      const desiredHeroH = this.activeBench
+        ? this.activeBench.heading +
+          THREE.MathUtils.clamp(shortestAngleDiff(this.activeBench.heading, playerLookAngle), -0.32, 0.32)
+        : playerLookAngle;
+      this.playerHeading += shortestAngleDiff(this.playerHeading, desiredHeroH) * (1 - Math.exp(-10 * dt));
       this.playerHero.group.rotation.y = this.playerHeading;
     } else if (chatActor) {
-      this.playerHero.setMotionState('idle', dt);
+      this.playerHero.group.position.set(this.playerX, this.playerY, this.playerZ);
+      this.playerHero.setMotionState(this.activeBench ? 'sit' : 'idle', dt);
       if (chatActor.external) {
         setExternalNpcAnimState(chatActor.external, chatActor.state === 'sitting' ? 'sit' : 'idle', dt);
       }
@@ -1816,7 +1887,11 @@ export class GameEngine {
         chatActor.mesh.rotation.y = chatActor.heading;
       }
       const playerLookAngle = Math.atan2(chatActor.x - this.playerX, chatActor.z - this.playerZ);
-      this.playerHeading += shortestAngleDiff(this.playerHeading, playerLookAngle) * (1 - Math.exp(-10 * dt));
+      const desiredHeroH = this.activeBench
+        ? this.activeBench.heading +
+          THREE.MathUtils.clamp(shortestAngleDiff(this.activeBench.heading, playerLookAngle), -0.32, 0.32)
+        : playerLookAngle;
+      this.playerHeading += shortestAngleDiff(this.playerHeading, desiredHeroH) * (1 - Math.exp(-10 * dt));
       this.playerHero.group.rotation.y = this.playerHeading;
     }
 
@@ -3022,29 +3097,357 @@ export class GameEngine {
     }
   }
 
+  private isPointObstructed(
+    x: number,
+    z: number,
+    radius: number,
+    room: InteriorRoom | null,
+    includeVehicles: boolean
+  ): boolean {
+    if (room) {
+      const minX = room.cx - room.halfW + 0.35 + radius;
+      const maxX = room.cx + room.halfW - 0.35 - radius;
+      const minZ = room.cz - room.halfD + 0.35 + radius;
+      const maxZ = room.cz + room.halfD - 0.35 - radius;
+      if (x < minX || x > maxX || z < minZ || z > maxZ) return true;
+      for (const c of room.colliders) {
+        const cx = THREE.MathUtils.clamp(x, c.minX, c.maxX);
+        const cz = THREE.MathUtils.clamp(z, c.minZ, c.maxZ);
+        const dx = x - cx;
+        const dz = z - cz;
+        if (dx * dx + dz * dz < radius * radius) return true;
+      }
+      return false;
+    }
+
+    const bound = this.world.cityBounds - radius;
+    if (Math.abs(x) > bound || Math.abs(z) > bound) return true;
+    for (const b of this.world.buildings) {
+      const bx = THREE.MathUtils.clamp(x, b.minX, b.maxX);
+      const bz = THREE.MathUtils.clamp(z, b.minZ, b.maxZ);
+      const dx = x - bx;
+      const dz = z - bz;
+      if (dx * dx + dz * dz < radius * radius) return true;
+    }
+    for (const p of this.world.props) {
+      const r = radius + p.radius;
+      const dx = x - p.x;
+      const dz = z - p.z;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    if (includeVehicles) {
+      for (const v of this.vehicles) {
+        if (Math.abs(v.speed) > 2.5) continue;
+        const vr = radius + Math.max(0.95, v.rig.width * 0.5);
+        const fx = Math.sin(v.heading);
+        const fz = Math.cos(v.heading);
+        for (const off of [-1.05, 1.05]) {
+          const dx = x - (v.x + fx * off);
+          const dz = z - (v.z + fz * off);
+          if (dx * dx + dz * dz < vr * vr) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private isSegmentBlockedByBuildings(
+    x1: number,
+    z1: number,
+    x2: number,
+    z2: number
+  ): boolean {
+    const dist = Math.hypot(x2 - x1, z2 - z1);
+    const steps = Math.min(18, Math.max(2, Math.ceil(dist / 2.6)));
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      const px = x1 + (x2 - x1) * t;
+      const pz = z1 + (z2 - z1) * t;
+      for (const b of this.world.buildings) {
+        if (
+          px >= b.minX - 0.5 &&
+          px <= b.maxX + 0.5 &&
+          pz >= b.minZ - 0.5 &&
+          pz <= b.maxZ + 0.5
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private steerAroundObstacles(
+    x: number,
+    z: number,
+    targetX: number,
+    targetZ: number,
+    radius: number,
+    avoidSide: 1 | -1,
+    avoidTimer: number,
+    room: InteriorRoom | null,
+    includeVehicles: boolean
+  ): { heading: number; avoidSide: 1 | -1; avoidTimer: number } {
+    const desiredHeading = Math.atan2(targetX - x, targetZ - z);
+    const dNear = room ? 0.5 : 0.72;
+    const dFar = room ? 0.98 : 1.45;
+    const checkClear = (ang: number, d: number) =>
+      !this.isPointObstructed(
+        x + Math.sin(ang) * d,
+        z + Math.cos(ang) * d,
+        radius,
+        room,
+        includeVehicles
+      );
+
+    const straightNear = checkClear(desiredHeading, dNear);
+    const straightFar = checkClear(desiredHeading, dFar);
+    if (straightNear && straightFar && avoidTimer <= 0) {
+      return { heading: desiredHeading, avoidSide, avoidTimer: 0 };
+    }
+
+    const candidates = [
+      0,
+      avoidSide * 0.48,
+      avoidSide * 0.92,
+      avoidSide * 1.32,
+      avoidSide * 1.72,
+      -avoidSide * 0.48,
+      -avoidSide * 0.92,
+      -avoidSide * 1.32,
+      -avoidSide * 1.72,
+      avoidSide * 2.25,
+      -avoidSide * 2.25,
+      Math.PI,
+    ];
+
+    let bestAngle = desiredHeading;
+    let bestScore = -9999;
+    let bestOffset = 0;
+
+    for (const off of candidates) {
+      const ang = desiredHeading + off;
+      const clearNear = checkClear(ang, dNear);
+      const clearFar = checkClear(ang, dFar);
+      let score = Math.cos(off) * 1.25;
+      if (clearNear) score += 4.0;
+      if (clearNear && clearFar) score += 4.5;
+      if (off !== 0 && Math.sign(off) === avoidSide) score += 0.45;
+      if (score > bestScore) {
+        bestScore = score;
+        bestAngle = ang;
+        bestOffset = off;
+      }
+    }
+
+    let nextSide = avoidSide;
+    let nextTimer = avoidTimer;
+    if (Math.abs(bestOffset) > 0.35) {
+      nextSide = bestOffset >= 0 ? 1 : -1;
+      nextTimer = room ? 0.65 : 0.85;
+    } else if (!straightNear || !straightFar) {
+      nextTimer = room ? 0.45 : 0.6;
+    }
+    return { heading: bestAngle, avoidSide: nextSide, avoidTimer: nextTimer };
+  }
+
+  private showPedBubble(
+    ped: PedActor,
+    text: string,
+    kind: 'warm' | 'casual' | 'angry' | 'fight',
+    duration = 3.2
+  ): void {
+    ped.socialBubbleTimer = duration;
+    ped.socialBubbleSprite.visible = true;
+    if (ped.socialBubbleText === `${kind}:${text}`) return;
+    ped.socialBubbleText = `${kind}:${text}`;
+
+    const canvas = ped.socialBubbleCanvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const bg =
+      kind === 'fight'
+        ? 'rgba(153, 27, 27, 0.94)'
+        : kind === 'angry'
+          ? 'rgba(180, 83, 9, 0.94)'
+          : kind === 'warm'
+            ? 'rgba(6, 95, 70, 0.92)'
+            : 'rgba(15, 23, 42, 0.9)';
+    const border =
+      kind === 'fight'
+        ? '#fca5a5'
+        : kind === 'angry'
+          ? '#fcd34d'
+          : kind === 'warm'
+            ? '#6ee7b7'
+            : '#94a3b8';
+
+    ctx.fillStyle = bg;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 3;
+    const padX = 12;
+    const padY = 8;
+    const w = canvas.width - padX * 2;
+    const h = canvas.height - padY * 2;
+    const r = 18;
+    ctx.beginPath();
+    ctx.moveTo(padX + r, padY);
+    ctx.lineTo(padX + w - r, padY);
+    ctx.quadraticCurveTo(padX + w, padY, padX + w, padY + r);
+    ctx.lineTo(padX + w, padY + h - r);
+    ctx.quadraticCurveTo(padX + w, padY + h, padX + w - r, padY + h);
+    ctx.lineTo(padX + r, padY + h);
+    ctx.quadraticCurveTo(padX, padY + h, padX, padY + h - r);
+    ctx.lineTo(padX, padY + r);
+    ctx.quadraticCurveTo(padX, padY, padX + r, padY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 23px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text.slice(0, 28), canvas.width * 0.5, canvas.height * 0.5 + 1);
+    ped.socialBubbleTex.needsUpdate = true;
+  }
+
+  private clearPedSocial(ped: PedActor): void {
+    const partner = ped.socialPartner;
+    ped.socialState = 'none';
+    ped.socialPartner = null;
+    ped.socialTimer = 0;
+    ped.socialLineTimer = 0;
+    ped.socialBubbleTimer = 0;
+    ped.socialBubbleSprite.visible = false;
+    if (partner && partner.socialPartner === ped) {
+      partner.socialState = 'none';
+      partner.socialPartner = null;
+      partner.socialTimer = 0;
+      partner.socialLineTimer = 0;
+      partner.socialCooldown = Math.max(partner.socialCooldown, 14);
+    }
+  }
+
+  private startPedSocialPair(a: PedActor, b: PedActor): void {
+    const relation = getNpcRelation(a.persona.id, b.persona.id);
+    a.socialPartner = b;
+    b.socialPartner = a;
+    a.socialCooldown = 28;
+    b.socialCooldown = 28;
+
+    if (relation === 'family') {
+      a.socialState = 'chatting';
+      b.socialState = 'chatting';
+      a.socialTimer = 6.5;
+      b.socialTimer = 6.5;
+      a.socialLineTimer = 2.4;
+      b.socialLineTimer = 2.4;
+      const lines = getFamilyBanter(a.persona.id, b.persona.id) ?? [
+        'Hey! Good to see you!',
+        'Take care on your walk!',
+      ];
+      this.showPedBubble(a, lines[0], 'warm', 3.4);
+      this.showPedBubble(b, lines[1], 'warm', 3.4);
+      return;
+    }
+
+    if (relation === 'friend' || relation === 'coworker') {
+      const minorDisagree = Math.random() < 0.14;
+      if (minorDisagree) {
+        a.socialState = 'arguing';
+        b.socialState = 'arguing';
+        a.socialTimer = 4.2;
+        b.socialTimer = 4.2;
+        this.showPedBubble(a, 'Seriously? Not again...', 'angry', 3.2);
+        this.showPedBubble(b, 'Hey, chill out!', 'angry', 3.2);
+      } else {
+        a.socialState = 'chatting';
+        b.socialState = 'chatting';
+        a.socialTimer = 5.8;
+        b.socialTimer = 5.8;
+        const friendPairs: Array<[string, string]> =
+          relation === 'coworker'
+            ? [
+                ['Busy shift out here?', 'Non-stop all morning!'],
+                ['Watch that corner!', 'Yeah, crazy drivers today.'],
+              ]
+            : [
+                ['Hey! Long time!', 'Good seeing you!'],
+                ['Grab coffee later?', 'Definitely, call me!'],
+              ];
+        const pair = friendPairs[Math.floor(Math.random() * friendPairs.length)];
+        this.showPedBubble(a, pair[0], 'warm', 3.2);
+        this.showPedBubble(b, pair[1], 'warm', 3.2);
+      }
+      return;
+    }
+
+    // Strangers: can be friendly, politely pass, argue, or start a street fight
+    const hotChance =
+      a.persona.temperament === 'hotheaded' || b.persona.temperament === 'hotheaded'
+        ? 0.42
+        : 0.22;
+    const isPoliceInvolved =
+      a.persona.role.startsWith('police') || b.persona.role.startsWith('police');
+    const roll = Math.random();
+
+    if (!isPoliceInvolved && roll < hotChance) {
+      const startsFightNow = roll < hotChance * 0.58;
+      a.socialState = startsFightNow ? 'fighting' : 'arguing';
+      b.socialState = startsFightNow ? 'fighting' : 'arguing';
+      a.socialTimer = startsFightNow ? 5.6 : 4.2;
+      b.socialTimer = a.socialTimer;
+      a.socialLineTimer = 1.6;
+      b.socialLineTimer = 1.6;
+      if (startsFightNow) {
+        this.showPedBubble(a, 'Watch where you walk!', 'fight', 3.0);
+        this.showPedBubble(b, 'Back off right now!', 'fight', 3.0);
+      } else {
+        this.showPedBubble(a, 'Hey, watch it!', 'angry', 3.0);
+        this.showPedBubble(b, 'Excuse me?!', 'angry', 3.0);
+      }
+      return;
+    }
+
+    a.socialState = 'chatting';
+    b.socialState = 'chatting';
+    a.socialTimer = 4.2;
+    b.socialTimer = 4.2;
+    const strangerPairs: Array<[string, string]> = [
+      ['Hey! Nice weather today.', 'Sure is! Take care.'],
+      ['Excuse me—busy street!', 'No worries, have a good one!'],
+      ['Hi! How is it going?', 'Doing alright, thanks!'],
+    ];
+    const pair = strangerPairs[Math.floor(Math.random() * strangerPairs.length)];
+    this.showPedBubble(a, pair[0], 'casual', 2.8);
+    this.showPedBubble(b, pair[1], 'casual', 2.8);
+  }
+
   private getRoutineWaypoint(
     x: number,
     z: number,
     targetX: number,
     targetZ: number
   ): { wx: number; wz: number } {
-    const dx = targetX - x;
-    const dz = targetZ - z;
-    if (Math.hypot(dx, dz) < 15) {
+    const dist = Math.hypot(targetX - x, targetZ - z);
+    if (dist < 14 || !this.isSegmentBlockedByBuildings(x, z, targetX, targetZ)) {
       return { wx: targetX, wz: targetZ };
     }
     const nearRoadX = Math.round(x / 40) * 40;
-    const laneX = nearRoadX + (x >= nearRoadX ? 7.0 : -7.0);
+    const laneX = nearRoadX + (x >= nearRoadX ? 7.2 : -7.2);
     const targetRoadZ = Math.round(targetZ / 40) * 40;
-    const laneZ = targetRoadZ + (targetZ >= targetRoadZ ? 7.0 : -7.0);
+    const laneZ = targetRoadZ + (targetZ >= targetRoadZ ? 7.2 : -7.2);
 
-    if (Math.abs(z - laneZ) > 3.5 && Math.abs(x - laneX) > 2.2) {
+    if (Math.abs(x - laneX) > 3.2 && Math.abs(z - laneZ) > 3.5) {
       return { wx: laneX, wz: z };
     }
     if (Math.abs(z - laneZ) > 2.8) {
       return { wx: laneX, wz: laneZ };
     }
-    if (Math.abs(x - targetX) > 5.0) {
+    if (Math.abs(x - targetX) > 4.5) {
       return { wx: targetX, wz: laneZ };
     }
     return { wx: targetX, wz: targetZ };
@@ -3057,8 +3460,54 @@ export class GameEngine {
     const currentPhase = this.getEffectivePhase();
     const elapsedTime = this.clock.elapsedTime;
 
+    // Pairwise social interaction triggers (family, friends, strangers chatting/arguing/fighting)
+    if (!this.activeInterior) {
+      for (let i = 0; i < pedCount; i++) {
+        const a = this.peds[i];
+        if (
+          a.socialState !== 'none' ||
+          a.socialCooldown > 0 ||
+          a.inConversation ||
+          a.knockTimer > 0 ||
+          a.scaredTimer > 0 ||
+          a.behaviorMode !== 'patrol' ||
+          a.ridingState !== 'none'
+        ) {
+          continue;
+        }
+        for (let j = i + 1; j < pedCount; j++) {
+          const b = this.peds[j];
+          if (
+            b.socialState !== 'none' ||
+            b.socialCooldown > 0 ||
+            b.inConversation ||
+            b.knockTimer > 0 ||
+            b.scaredTimer > 0 ||
+            b.behaviorMode !== 'patrol' ||
+            b.ridingState !== 'none'
+          ) {
+            continue;
+          }
+          const d = Math.hypot(a.x - b.x, a.z - b.z);
+          if (d < 2.85) {
+            this.startPedSocialPair(a, b);
+            break;
+          }
+        }
+      }
+    }
+
     for (let i = 0; i < pedCount; i++) {
       const ped = this.peds[i];
+      if (ped.socialCooldown > 0) {
+        ped.socialCooldown = Math.max(0, ped.socialCooldown - dt);
+      }
+      if (ped.socialBubbleTimer > 0) {
+        ped.socialBubbleTimer = Math.max(0, ped.socialBubbleTimer - dt);
+        if (ped.socialBubbleTimer <= 0) {
+          ped.socialBubbleSprite.visible = false;
+        }
+      }
       if (ped.scaredTimer > 0) {
         ped.scaredTimer = Math.max(0, ped.scaredTimer - dt);
         if (ped.scaredTimer <= 0 && ped.behaviorMode === 'flee') {
@@ -3075,6 +3524,7 @@ export class GameEngine {
 
       // 1. Companion Seated Inside Player's Vehicle
       if (ped.ridingState === 'seated' && ped.ridingVehicle) {
+        ped.socialBubbleSprite.visible = false;
         const rv = ped.ridingVehicle;
         if (rv !== this.activeVehicle || ped.behaviorMode !== 'follow') {
           this.dismountCompanionFromVehicle(ped, rv);
@@ -3093,6 +3543,7 @@ export class GameEngine {
 
       // 2. Companion Sprinting to Board Player's Vehicle
       if (ped.ridingState === 'boarding' && ped.ridingVehicle) {
+        this.clearPedSocial(ped);
         const rv = ped.ridingVehicle;
         if (rv !== this.activeVehicle || ped.behaviorMode !== 'follow') {
           ped.ridingVehicle = null;
@@ -3130,6 +3581,7 @@ export class GameEngine {
       }
 
       if (ped.inConversation) {
+        this.clearPedSocial(ped);
         if (ped.externalNpc) {
           setExternalNpcAnimState(ped.externalNpc, 'idle', dt);
         }
@@ -3139,6 +3591,7 @@ export class GameEngine {
       }
 
       if (ped.knockTimer > 0) {
+        this.clearPedSocial(ped);
         ped.knockTimer -= dt;
         ped.x += ped.vx * dt;
         ped.z += ped.vz * dt;
@@ -3177,6 +3630,10 @@ export class GameEngine {
         distToPlayer < 14 &&
         !ped.persona.role.startsWith('police');
       const isFleeing = ped.scaredTimer > 0 || ped.behaviorMode === 'flee' || isWantedNearby;
+      if (isFleeing || ped.behaviorMode !== 'patrol') {
+        this.clearPedSocial(ped);
+      }
+
       const baseWalk = ped.externalNpc?.walkSpeed ?? 2.05;
       const rainBoost =
         this.rainIntensity > 0.35 && !ped.persona.role.startsWith('police') ? 1.25 : 1.0;
@@ -3185,14 +3642,24 @@ export class GameEngine {
       let bobY = 0;
 
       if (isFleeing) {
-        // Run actively AWAY from the player
-        const awayAngle = Math.atan2(ped.x - this.playerX, ped.z - this.playerZ);
-        if (ped.behaviorMode !== 'flee') {
-          ped.fleeAngle = awayAngle;
-        } else {
-          ped.fleeAngle +=
-            shortestAngleDiff(ped.fleeAngle, awayAngle) * (1 - Math.exp(-2.5 * dt));
-        }
+        // Run actively AWAY from the player while steering around buildings/props
+        const awayX = ped.x + Math.sin(Math.atan2(ped.x - this.playerX, ped.z - this.playerZ)) * 12;
+        const awayZ = ped.z + Math.cos(Math.atan2(ped.x - this.playerX, ped.z - this.playerZ)) * 12;
+        const steered = this.steerAroundObstacles(
+          ped.x,
+          ped.z,
+          awayX,
+          awayZ,
+          0.38,
+          ped.avoidSide,
+          ped.avoidTimer,
+          null,
+          true
+        );
+        ped.avoidSide = steered.avoidSide;
+        ped.avoidTimer = steered.avoidTimer;
+        ped.fleeAngle +=
+          shortestAngleDiff(ped.fleeAngle, steered.heading) * (1 - Math.exp(-6 * dt));
         const fleeSpeed = Math.max(4.4, baseWalk * 2.25);
         ped.x += Math.sin(ped.fleeAngle) * fleeSpeed * dt;
         ped.z += Math.cos(ped.fleeAngle) * fleeSpeed * dt;
@@ -3204,7 +3671,6 @@ export class GameEngine {
           ped.behaviorMode = 'patrol';
           this.showToast(`توقف ${ped.persona.name} لأنك ابتعدت بالسيارة`);
         } else if (this.activeVehicle && distToPlayer < 38) {
-          // Player entered a vehicle (or stopped close by): sprint & board!
           ped.ridingVehicle = this.activeVehicle;
           ped.ridingState = 'boarding';
           ped.boardingTimer = 0;
@@ -3217,25 +3683,131 @@ export class GameEngine {
           const slotAngle = this.playerHeading + Math.PI + angleRel;
           const slotX = this.playerX + Math.sin(slotAngle) * 2.3;
           const slotZ = this.playerZ + Math.cos(slotAngle) * 2.3;
-          const dxSlot = slotX - ped.x;
-          const dzSlot = slotZ - ped.z;
-          const distSlot = Math.hypot(dxSlot, dzSlot);
+          const distSlot = Math.hypot(slotX - ped.x, slotZ - ped.z);
 
           if (distSlot > 1.05 && distToPlayer > 1.65) {
             const shouldSprint = distSlot > 5.2 || this.input.sprint;
             const followSpeed = shouldSprint
               ? Math.max(4.6, baseWalk * 2.25)
               : Math.max(2.6, baseWalk * 1.35);
+            const steered = this.steerAroundObstacles(
+              ped.x,
+              ped.z,
+              slotX,
+              slotZ,
+              0.38,
+              ped.avoidSide,
+              ped.avoidTimer,
+              this.activeInterior,
+              !this.activeInterior
+            );
+            ped.avoidSide = steered.avoidSide;
+            ped.avoidTimer = steered.avoidTimer;
             const step = Math.min(distSlot, followSpeed * dt);
-            ped.x += (dxSlot / distSlot) * step;
-            ped.z += (dzSlot / distSlot) * step;
-            const targetH = Math.atan2(dxSlot, dzSlot);
-            ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-11 * dt));
+            ped.x += Math.sin(steered.heading) * step;
+            ped.z += Math.cos(steered.heading) * step;
+            ped.heading += shortestAngleDiff(ped.heading, steered.heading) * (1 - Math.exp(-11 * dt));
             animState = shouldSprint ? 'run' : 'walk';
           } else {
             const lookPlayer = Math.atan2(this.playerX - ped.x, this.playerZ - ped.z);
             ped.heading += shortestAngleDiff(ped.heading, lookPlayer) * (1 - Math.exp(-8 * dt));
             animState = 'idle';
+          }
+        }
+      } else if (ped.socialState !== 'none' && ped.socialPartner) {
+        const partner = ped.socialPartner;
+        const dPair = Math.hypot(partner.x - ped.x, partner.z - ped.z);
+        ped.socialTimer -= dt;
+        const facePartner = Math.atan2(partner.x - ped.x, partner.z - ped.z);
+        ped.heading += shortestAngleDiff(ped.heading, facePartner) * (1 - Math.exp(-12 * dt));
+
+        // Police intervention breaks up nearby street fights!
+        if (ped.socialState === 'fighting' && ped.index < partner.index) {
+          const nearbyCop = this.peds.find(
+            (c) =>
+              c !== ped &&
+              c !== partner &&
+              c.persona.role.startsWith('police') &&
+              c.knockTimer <= 0 &&
+              Math.hypot(c.x - ped.x, c.z - ped.z) < 16
+          );
+          if (nearbyCop && Math.hypot(nearbyCop.x - ped.x, nearbyCop.z - ped.z) < 4.5) {
+            this.showPedBubble(nearbyCop, 'Break it up! Stop!', 'angry', 3.0);
+            this.showPedBubble(ped, 'Alright, leaving!', 'casual', 2.4);
+            this.clearPedSocial(ped);
+            ped.scaredTimer = 3.5;
+            partner.scaredTimer = 3.5;
+            animState = 'run';
+          }
+        }
+
+        if (ped.socialState === 'fighting') {
+          if (dPair > 1.25) {
+            ped.x += Math.sin(facePartner) * 2.5 * dt;
+            ped.z += Math.cos(facePartner) * 2.5 * dt;
+          } else if (dPair < 0.85) {
+            ped.x -= Math.sin(facePartner) * 1.6 * dt;
+            ped.z -= Math.cos(facePartner) * 1.6 * dt;
+          }
+          ped.socialSwingPhase += dt * 9.5;
+          animState = 'fight';
+          ped.socialLineTimer -= dt;
+          if (ped.socialLineTimer <= 0) {
+            ped.socialLineTimer = 2.0;
+            const punchLines = ['Back off!', 'Take that!', 'Stop pushing!', 'Had enough?!'];
+            this.showPedBubble(
+              ped,
+              punchLines[(ped.index + Math.floor(elapsedTime)) % punchLines.length],
+              'fight',
+              2.0
+            );
+            if (distToPlayer < 16 && ped.index < partner.index) {
+              this.sound.playPunch();
+            }
+          }
+          if (ped.socialTimer <= 0) {
+            const loser = ped.index < partner.index ? partner : ped;
+            this.clearPedSocial(ped);
+            loser.knockTimer = 1.6;
+            const pushAng = Math.atan2(loser.x - ped.x, loser.z - ped.z);
+            loser.vx = Math.sin(pushAng) * 4.5;
+            loser.vz = Math.cos(pushAng) * 4.5;
+            loser.scaredTimer = 4.5;
+          }
+        } else if (ped.socialState === 'arguing') {
+          if (dPair > 1.6) {
+            ped.x += Math.sin(facePartner) * 1.4 * dt;
+            ped.z += Math.cos(facePartner) * 1.4 * dt;
+          }
+          bobY = Math.abs(Math.sin(elapsedTime * 7 + ped.index)) * 0.05;
+          animState = 'idle';
+          if (ped.socialTimer <= 0) {
+            if (
+              ped.index < partner.index &&
+              (ped.persona.temperament === 'hotheaded' || partner.persona.temperament === 'hotheaded') &&
+              Math.random() < 0.45
+            ) {
+              ped.socialState = 'fighting';
+              partner.socialState = 'fighting';
+              ped.socialTimer = 5.0;
+              partner.socialTimer = 5.0;
+              this.showPedBubble(ped, 'That is it!', 'fight', 2.4);
+              this.showPedBubble(partner, 'Bring it on!', 'fight', 2.4);
+            } else {
+              this.clearPedSocial(ped);
+            }
+          }
+        } else {
+          // Friendly chatting / family reunion
+          if (dPair > 1.75) {
+            ped.x += Math.sin(facePartner) * 1.25 * dt;
+            ped.z += Math.cos(facePartner) * 1.25 * dt;
+            animState = 'walk';
+          } else {
+            animState = 'idle';
+          }
+          if (ped.socialTimer <= 0) {
+            this.clearPedSocial(ped);
           }
         }
       } else if (ped.cheerTimer > 0) {
@@ -3251,7 +3823,6 @@ export class GameEngine {
         ped.pauseTimer -= dt;
         animState = 'idle';
       } else if (ped.routineStage === 'dwell') {
-        // Purposefully staying at destination (Workplace, Shop, Cafe, Hospital, or Home) without circular wandering
         ped.routineDwellTimer -= dt;
         animState = 'idle';
 
@@ -3271,13 +3842,12 @@ export class GameEngine {
         }
 
         if (ped.routineDwellTimer <= 0) {
-          // Advance cleanly to next real stop in daily routine (Home <-> Work <-> Errand/Cafe)
           this.assignPedRoutine(ped, currentPhase, ped.routineStepIndex + 1);
         }
       } else {
-        // Purposeful sidewalk commute to current destination (Home, Workplace, Cafe, Clinic, etc.)
+        // Purposeful sidewalk commute with real multi-angle obstacle avoidance
         const distDest = Math.hypot(ped.routineTargetX - ped.x, ped.routineTargetZ - ped.z);
-        if (distDest <= 1.85) {
+        if (distDest <= 1.95) {
           ped.routineStage = 'dwell';
           animState = 'idle';
         } else {
@@ -3287,32 +3857,37 @@ export class GameEngine {
             ped.routineTargetX,
             ped.routineTargetZ
           );
-          const dxW = wx - ped.x;
-          const dzW = wz - ped.z;
-          const distW = Math.max(0.01, Math.hypot(dxW, dzW));
+          const steered = this.steerAroundObstacles(
+            ped.x,
+            ped.z,
+            wx,
+            wz,
+            0.4,
+            ped.avoidSide,
+            ped.avoidTimer,
+            null,
+            true
+          );
+          ped.avoidSide = steered.avoidSide;
+          ped.avoidTimer = steered.avoidTimer;
           const moveSpeed = baseWalk * rainBoost;
-          let targetH = Math.atan2(dxW, dzW);
-          if (ped.avoidTimer > 0) {
-            targetH += ped.avoidSide * 0.65;
-          }
-          ped.x += Math.sin(targetH) * moveSpeed * dt;
-          ped.z += Math.cos(targetH) * moveSpeed * dt;
-          ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-9 * dt));
+          ped.x += Math.sin(steered.heading) * moveSpeed * dt;
+          ped.z += Math.cos(steered.heading) * moveSpeed * dt;
+          ped.heading += shortestAngleDiff(ped.heading, steered.heading) * (1 - Math.exp(-9 * dt));
           animState =
             this.rainIntensity > 0.72 && !ped.persona.role.startsWith('police')
               ? 'run'
               : 'walk';
 
-          // Stuck detector: switch detour side if blocked for > 1.4s
           ped.stuckTimer += dt;
-          if (ped.stuckTimer >= 1.4) {
+          if (ped.stuckTimer >= 1.5) {
             const moved = Math.hypot(ped.x - ped.lastCheckX, ped.z - ped.lastCheckZ);
             ped.lastCheckX = ped.x;
             ped.lastCheckZ = ped.z;
             ped.stuckTimer = 0;
             if (moved < 0.45) {
               ped.avoidSide = (ped.avoidSide * -1) as 1 | -1;
-              ped.avoidTimer = 1.1;
+              ped.avoidTimer = 1.25;
             }
           }
         }
@@ -3327,15 +3902,13 @@ export class GameEngine {
       if (pedWall.hit) {
         if (isFleeing) {
           ped.fleeAngle += ped.avoidSide * Math.PI * 0.45;
-        } else if (ped.behaviorMode === 'follow' || ped.routineStage === 'travel') {
-          if (ped.avoidTimer <= 0) {
-            ped.avoidTimer = 0.75;
-          }
-          const slideAngle = ped.heading + ped.avoidSide * (Math.PI * 0.42);
-          ped.x += Math.sin(slideAngle) * 1.35 * dt;
-          ped.z += Math.cos(slideAngle) * 1.35 * dt;
         } else {
-          ped.dir = (ped.dir * -1) as 1 | -1;
+          if (ped.avoidTimer <= 0) {
+            ped.avoidTimer = 0.85;
+          }
+          const slideAngle = ped.heading + ped.avoidSide * (Math.PI * 0.45);
+          ped.x += Math.sin(slideAngle) * 1.45 * dt;
+          ped.z += Math.cos(slideAngle) * 1.45 * dt;
         }
       }
 
@@ -3351,6 +3924,7 @@ export class GameEngine {
           ped.x = hitV.x;
           ped.z = hitV.z;
           if (vSpeed > 5.2) {
+            this.clearPedSocial(ped);
             ped.knockTimer = 2.8;
             ped.scaredTimer = 8.0;
             ped.behaviorMode = 'flee';
@@ -3366,9 +3940,7 @@ export class GameEngine {
             }
             break;
           } else {
-            if (ped.behaviorMode === 'patrol') {
-              ped.dir = (ped.dir * -1) as 1 | -1;
-            }
+            ped.avoidTimer = Math.max(ped.avoidTimer, 0.65);
           }
         }
       }
@@ -3385,7 +3957,13 @@ export class GameEngine {
           }
         }
       } else if (distToPlayer < 65) {
-        if (animState === 'idle') {
+        if (animState === 'fight') {
+          const punch = Math.sin(ped.socialSwingPhase);
+          ped.rig.leftArm.rotation.x = -1.15 - Math.max(0, punch) * 0.65;
+          ped.rig.rightArm.rotation.x = -1.15 - Math.max(0, -punch) * 0.65;
+          ped.rig.leftLeg.rotation.x = -0.25;
+          ped.rig.rightLeg.rotation.x = 0.25;
+        } else if (animState === 'idle') {
           ped.rig.leftLeg.rotation.x *= 0.85;
           ped.rig.rightLeg.rotation.x *= 0.85;
           ped.rig.leftArm.rotation.x *= 0.85;
@@ -3414,7 +3992,7 @@ export class GameEngine {
         const dx = a.x - b.x;
         const dz = a.z - b.z;
         const distSq = dx * dx + dz * dz;
-        const minDist = 0.72;
+        const minDist = a.socialState === 'fighting' && a.socialPartner === b ? 0.92 : 0.72;
         if (distSq < minDist * minDist && distSq > 0.0001) {
           const dist = Math.sqrt(distSq);
           const push = (minDist - dist) * 0.5;
@@ -3541,6 +4119,10 @@ export class GameEngine {
         continue;
       }
 
+      if (actor.avoidTimer > 0) {
+        actor.avoidTimer = Math.max(0, actor.avoidTimer - dt);
+      }
+
       if (actor.scaredTimer > 0) {
         actor.scaredTimer = Math.max(0, actor.scaredTimer - dt);
         if (actor.scaredTimer <= 0) actor.scared = false;
@@ -3561,27 +4143,54 @@ export class GameEngine {
         continue;
       }
 
-      // Autonomous Customer Life Loop: walk to counter -> buy -> carry food/coffee -> sit in chair -> leave
+      // Autonomous Customer Life Loop with real multi-feeler steering around tables, walls & furniture
       let anim: NpcAnimState = 'idle';
 
+      const walkSteeredToward = (tx: number, tz: number, checkRadius = 0.36) => {
+        const steered = this.steerAroundObstacles(
+          actor.x,
+          actor.z,
+          tx,
+          tz,
+          checkRadius,
+          actor.avoidSide,
+          actor.avoidTimer,
+          room,
+          false
+        );
+        actor.avoidSide = steered.avoidSide;
+        actor.avoidTimer = steered.avoidTimer;
+        const distGoal = Math.hypot(tx - actor.x, tz - actor.z);
+        const step = Math.min(distGoal, actor.walkSpeed * dt);
+        actor.x += Math.sin(steered.heading) * step;
+        actor.z += Math.cos(steered.heading) * step;
+        const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.32);
+        actor.x = res.x;
+        actor.z = res.z;
+        actor.heading += shortestAngleDiff(actor.heading, steered.heading) * (1 - Math.exp(-9 * dt));
+
+        actor.stuckTimer += dt;
+        if (actor.stuckTimer >= 1.25) {
+          const moved = Math.hypot(actor.x - actor.lastCheckX, actor.z - actor.lastCheckZ);
+          actor.lastCheckX = actor.x;
+          actor.lastCheckZ = actor.z;
+          actor.stuckTimer = 0;
+          if (moved < 0.32) {
+            actor.avoidSide = (actor.avoidSide * -1) as 1 | -1;
+            actor.avoidTimer = 1.05;
+          }
+        }
+      };
+
       if (actor.state === 'to_counter') {
-        const dx = actor.targetX - actor.x;
-        const dz = actor.targetZ - actor.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist < 0.45) {
+        const dist = Math.hypot(actor.targetX - actor.x, actor.targetZ - actor.z);
+        if (dist < 0.48) {
           actor.state = 'buying';
           actor.stateTimer = 2.4 + Math.random() * 1.4;
           actor.heading = Math.PI;
           anim = 'idle';
         } else {
-          const step = Math.min(dist, actor.walkSpeed * dt);
-          actor.x += (dx / dist) * step;
-          actor.z += (dz / dist) * step;
-          const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.34);
-          actor.x = res.x;
-          actor.z = res.z;
-          const th = Math.atan2(dx, dz);
-          actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+          walkSteeredToward(actor.targetX, actor.targetZ, 0.36);
           anim = 'walk';
         }
       } else if (actor.state === 'buying') {
@@ -3610,10 +4219,8 @@ export class GameEngine {
         if (!seat) {
           actor.state = 'to_exit';
         } else {
-          const dx = seat.x - actor.x;
-          const dz = seat.z - actor.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist < 0.42) {
+          const dist = Math.hypot(seat.x - actor.x, seat.z - actor.z);
+          if (dist < 0.48) {
             actor.x = seat.x;
             actor.z = seat.z;
             actor.y = room.floorY;
@@ -3622,18 +4229,18 @@ export class GameEngine {
             actor.stateTimer = 11 + Math.random() * 8;
             anim = 'sit';
           } else {
-            const step = Math.min(dist, actor.walkSpeed * dt);
-            actor.x += (dx / dist) * step;
-            actor.z += (dz / dist) * step;
-            const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.3);
-            actor.x = res.x;
-            actor.z = res.z;
-            if (res.hit) {
-              actor.x += Math.cos(actor.heading) * 0.9 * dt;
-              actor.z -= Math.sin(actor.heading) * 0.9 * dt;
+            // Approach from the open walkway behind/beside the chair first when far from the chair
+            let navX = seat.x;
+            let navZ = seat.z;
+            if (dist > 0.95) {
+              const appX = seat.x - Math.sin(seat.heading) * 0.56;
+              const appZ = seat.z - Math.cos(seat.heading) * 0.56;
+              if (!this.isPointObstructed(appX, appZ, 0.28, room, false)) {
+                navX = appX;
+                navZ = appZ;
+              }
             }
-            const th = Math.atan2(dx, dz);
-            actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+            walkSteeredToward(navX, navZ, 0.34);
             anim = 'walk';
           }
         }
@@ -3668,10 +4275,8 @@ export class GameEngine {
           actor.stateTimer = 2.0;
         }
       } else if (actor.state === 'to_exit') {
-        const dx = actor.targetX - actor.x;
-        const dz = actor.targetZ - actor.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist < 0.6) {
+        const dist = Math.hypot(actor.targetX - actor.x, actor.targetZ - actor.z);
+        if (dist < 0.62) {
           anim = 'idle';
           actor.stateTimer -= dt;
           if (actor.stateTimer <= 0) {
@@ -3682,14 +4287,7 @@ export class GameEngine {
             actor.state = 'to_counter';
           }
         } else {
-          const step = Math.min(dist, actor.walkSpeed * dt);
-          actor.x += (dx / dist) * step;
-          actor.z += (dz / dist) * step;
-          const res = this.resolveInteriorCircleCollisions(room, actor.x, actor.z, 0.34);
-          actor.x = res.x;
-          actor.z = res.z;
-          const th = Math.atan2(dx, dz);
-          actor.heading += shortestAngleDiff(actor.heading, th) * (1 - Math.exp(-8 * dt));
+          walkSteeredToward(actor.targetX, actor.targetZ, 0.36);
           anim = 'walk';
         }
       }
@@ -3699,6 +4297,30 @@ export class GameEngine {
       actor.shadow.position.set(actor.x - room.cx, room.floorY + 0.015, actor.z - room.cz);
       actor.shadow.visible = actor.state !== 'sitting';
       animateActor(actor, anim);
+    }
+
+    // Soft actor-to-actor indoor separation so customers never block each other
+    for (let i = 0; i < room.actors.length; i++) {
+      const a = room.actors[i];
+      if (a.state === 'sitting' || a.kind === 'staff') continue;
+      for (let j = i + 1; j < room.actors.length; j++) {
+        const b = room.actors[j];
+        if (b.state === 'sitting' || b.kind === 'staff') continue;
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = 0.64;
+        if (distSq < minDist * minDist && distSq > 0.0001) {
+          const dist = Math.sqrt(distSq);
+          const push = (minDist - dist) * 0.5;
+          a.x += (dx / dist) * push;
+          a.z += (dz / dist) * push;
+          b.x -= (dx / dist) * push;
+          b.z -= (dz / dist) * push;
+        }
+      }
+      a.mesh.position.x = a.x - room.cx;
+      a.mesh.position.z = a.z - room.cz;
     }
   }
 
@@ -4623,7 +5245,11 @@ export class GameEngine {
     window.removeEventListener('keyup', this.handleKeyUp);
     this.playerHero.dispose();
     this.playerDriverNpc?.dispose();
-    this.peds.forEach((p) => p.externalNpc?.dispose());
+    this.peds.forEach((p) => {
+      p.externalNpc?.dispose();
+      p.socialBubbleTex.dispose();
+      p.socialBubbleMat.dispose();
+    });
     this.vehicles.forEach((v) => v.driverNpc?.dispose());
     this.vehicleDisposables.forEach((d) => d.dispose());
     clearExternalVehicleCache();

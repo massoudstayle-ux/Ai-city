@@ -23,6 +23,9 @@ export interface NpcRoutineSlot {
   dwellSeconds: number;
 }
 
+export type NpcTemperament = 'warm' | 'calm' | 'hotheaded';
+export type NpcRelationKind = 'family' | 'friend' | 'coworker' | 'stranger';
+
 export interface NpcPersona {
   id: string;
   name: string;
@@ -38,6 +41,63 @@ export interface NpcPersona {
   quickPrompts: string[];
   home: NpcHomeLocation;
   routine: NpcRoutineSlot[];
+  temperament: NpcTemperament;
+  familyGroup?: string;
+  friendGroup?: string;
+}
+
+const FAMILY_PAIRS: Record<string, { group: string; labelA: string; labelB: string }> = {
+  'npc-woman-0|npc-elder_woman-6': {
+    group: 'sisters',
+    labelA: 'Sis, how is Mom?',
+    labelB: 'Still feverish—hurrying home!',
+  },
+  'npc-elder_man-3|npc-kid_girl-5': {
+    group: 'grandpa-granddaughter',
+    labelA: 'Be safe walking home, sweetheart!',
+    labelB: 'See you at dinner, Grandpa!',
+  },
+  'npc-man-4|npc-kid_boy-10': {
+    group: 'brothers',
+    labelA: 'Almost done—wait up, bro!',
+    labelB: 'Hurry up, I am starving!',
+  },
+  'npc-elder_man-11|npc-kid_boy-2': {
+    group: 'grandpa-grandson',
+    labelA: 'Slow down, boy!',
+    labelB: 'Race you home, Grandpa!',
+  },
+};
+
+const FRIEND_GROUPS: Record<string, string> = {
+  'npc-police_man-1': 'precinct',
+  'npc-police_woman-7': 'precinct',
+  'npc-doctor-12': 'downtown_mates',
+  'npc-man-9': 'downtown_mates',
+  'npc-woman-8': 'night_crowd',
+  'npc-chef-13': 'night_crowd',
+  'npc-dj-14': 'night_crowd',
+};
+
+export function getNpcRelation(aId: string, bId: string): NpcRelationKind {
+  if (aId === bId) return 'stranger';
+  const k1 = `${aId}|${bId}`;
+  const k2 = `${bId}|${aId}`;
+  if (FAMILY_PAIRS[k1] || FAMILY_PAIRS[k2]) return 'family';
+  const fa = FRIEND_GROUPS[aId];
+  const fb = FRIEND_GROUPS[bId];
+  if (fa && fb && fa === fb) {
+    return fa === 'precinct' ? 'coworker' : 'friend';
+  }
+  return 'stranger';
+}
+
+export function getFamilyBanter(aId: string, bId: string): [string, string] | null {
+  const forward = FAMILY_PAIRS[`${aId}|${bId}`];
+  if (forward) return [forward.labelA, forward.labelB];
+  const reverse = FAMILY_PAIRS[`${bId}|${aId}`];
+  if (reverse) return [reverse.labelB, reverse.labelA];
+  return null;
 }
 
 export const CITY_HOMES: Record<string, NpcHomeLocation> = {
@@ -116,9 +176,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Running ten minutes late to a client meeting near Central Plaza.',
         voice: 'Kore',
         voiceStyle: 'Natural, slightly hurried adult woman speaking English conversationally',
-        greeting: 'Oh, hey—sorry if I am walking fast, I am already ten minutes late to work!',
-        quickPrompts: ['Late for work?', 'Need a ride?', 'Take a breather!'],
+        greeting: "Hey! Sorry, I'm in a rush.",
+        quickPrompts: ['Late for work?', 'Need a ride?', 'Take care!'],
         home: CITY_HOMES.downtownLofts,
+        temperament: 'hotheaded',
+        familyGroup: 'palm-sisters',
         routine: [
           {
             phase: 'day',
@@ -162,9 +224,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Watching intersections because drivers kept running red lights all morning.',
         voice: 'Fenrir',
         voiceStyle: 'Steady, calm male officer speaking English conversationally',
-        greeting: 'Morning. Half the drivers out here forgot what a red light means today.',
-        quickPrompts: ['Crazy traffic today?', 'Quiet shift?', 'Need backup?'],
+        greeting: 'Hey. Busy day out here.',
+        quickPrompts: ['Crazy traffic?', 'Quiet shift?', 'Stay safe'],
         home: CITY_HOMES.eastsideTowers,
+        temperament: 'calm',
+        friendGroup: 'precinct',
         routine: [
           {
             phase: 'day',
@@ -205,9 +269,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Finished school early and wants to see fast cars before heading home for dinner.',
         voice: 'Puck',
         voiceStyle: 'Cheerful, energetic young boy speaking English naturally',
-        greeting: 'Whoa, did you just hear that engine roar down the avenue? Crazy loud!',
-        quickPrompts: ['Like fast cars?', 'Heading home?', 'Hop in for a spin?'],
+        greeting: "Hey! What's up?",
+        quickPrompts: ['Heading home?', 'Like cars?', 'Want a lift?'],
         home: CITY_HOMES.sunsetVillas,
+        temperament: 'warm',
+        familyGroup: 'sunset-family',
         routine: [
           {
             phase: 'day',
@@ -251,9 +317,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Taking his time walking home with groceries and enjoying the breeze.',
         voice: 'Charon',
         voiceStyle: 'Warm, grandfatherly older man speaking English cheerfully',
-        greeting: 'Hey there! Lovely breeze today, isn’t it? Just picking up bread on my way home.',
-        quickPrompts: ['How is your day?', 'Walk together?', 'Need a lift home?'],
+        greeting: 'Hey! How are you?',
+        quickPrompts: ['Doing good!', 'How is your day?', 'Need a lift?'],
         home: CITY_HOMES.gardenFlats,
+        temperament: 'warm',
+        familyGroup: 'harbor-grandpa',
         routine: [
           {
             phase: 'day',
@@ -297,9 +365,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Exhausted from working since 6 AM and badly needs a hot meal before going home.',
         voice: 'Puck',
         voiceStyle: 'Tired, down-to-earth adult man speaking English casually',
-        greeting: 'Man, been on my feet since six in the morning... my legs feel like lead today.',
-        quickPrompts: ['Long shift today?', 'Grab some food!', 'Need a ride home?'],
+        greeting: 'Hey... exhausted today.',
+        quickPrompts: ['Long shift?', 'Grab some food', 'Need a ride?'],
         home: CITY_HOMES.harborView,
+        temperament: 'hotheaded',
+        familyGroup: 'harbor-brothers',
         routine: [
           {
             phase: 'day',
@@ -343,9 +413,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Headed to meet her older sister after grabbing an afternoon snack.',
         voice: 'Zephyr',
         voiceStyle: 'Bright, friendly young girl speaking English naturally',
-        greeting: 'Hey! Have you seen how golden the sunlight looks on the water right now?',
-        quickPrompts: ['Heading somewhere?', 'Walk with me!', 'Nice weather today'],
+        greeting: "Hi! How's it going?",
+        quickPrompts: ['Going great!', 'Heading home?', 'Walk with me!'],
         home: CITY_HOMES.breezeResidences,
+        temperament: 'warm',
+        familyGroup: 'harbor-grandpa',
         routine: [
           {
             phase: 'day',
@@ -389,9 +461,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Her mother has a high fever at home, so she is hurrying between the hospital pharmacy and home.',
         voice: 'Kore',
         voiceStyle: 'Gentle, slightly worried caring woman speaking English softly',
-        greeting: 'Excuse me... sorry, my mind is elsewhere. My mom caught a bad fever and I am picking up her medicine.',
-        quickPrompts: ['Hope she recovers soon', 'Need a fast ride?', 'Can I help?'],
+        greeting: "Excuse me... I'm in a hurry.",
+        quickPrompts: ['Everything okay?', 'Need a ride?', 'Can I help?'],
         home: CITY_HOMES.palmHeights,
+        temperament: 'calm',
+        familyGroup: 'palm-sisters',
         routine: [
           {
             phase: 'day',
@@ -435,9 +509,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Checking signals because a few impatient drivers ignored the crosswalk earlier.',
         voice: 'Kore',
         voiceStyle: 'Firm, clear female officer speaking English crisply',
-        greeting: 'Busy morning. At least traffic is finally stopping properly at the lights now.',
-        quickPrompts: ['Tough shift?', 'Any trouble nearby?', 'Keep up the good work'],
+        greeting: 'Hey. Everything alright?',
+        quickPrompts: ['All good', 'Busy shift?', 'Take care'],
         home: CITY_HOMES.cornicheSuites,
+        temperament: 'calm',
+        friendGroup: 'precinct',
         routine: [
           {
             phase: 'day',
@@ -481,9 +557,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Almost spilled her coffee dodging a speeding car and is walking to cool off.',
         voice: 'Zephyr',
         voiceStyle: 'Expressive, lively young woman speaking English casually',
-        greeting: 'Whoa—did you see how close that car cut the corner? Almost made me drop my phone!',
-        quickPrompts: ['People drive crazy!', 'Are you alright?', 'Want a safer ride?'],
+        greeting: "Hey! How's your day?",
+        quickPrompts: ['Pretty good!', 'Busy day?', 'Want a ride?'],
         home: CITY_HOMES.cornicheSuites,
+        temperament: 'hotheaded',
+        friendGroup: 'night_crowd',
         routine: [
           {
             phase: 'day',
@@ -527,9 +605,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Just got great news about a job promotion and wants to celebrate.',
         voice: 'Puck',
         voiceStyle: 'Warm, genuinely happy adult man speaking English enthusiastically',
-        greeting: 'Hey! Honestly having the best day—just got the call that I landed a new job! How is yours going?',
-        quickPrompts: ['Congrats man!', 'Celebrating tonight?', 'Walk with me!'],
+        greeting: 'Hey! Great day, right?',
+        quickPrompts: ['How are you?', 'Good news?', 'Walk with me!'],
         home: CITY_HOMES.gardenFlats,
+        temperament: 'warm',
+        friendGroup: 'downtown_mates',
         routine: [
           {
             phase: 'day',
@@ -573,9 +653,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Waiting on his brother to finish work so they can finally grab dinner.',
         voice: 'Puck',
         voiceStyle: 'Playful teenage boy speaking English casually',
-        greeting: 'Ugh, my brother said five minutes twenty minutes ago... I am starving!',
-        quickPrompts: ['Waiting long?', 'Grab a burger!', 'Want a ride?'],
+        greeting: 'Hey... waiting on my brother.',
+        quickPrompts: ['Waiting long?', 'Hungry?', 'Need a ride?'],
         home: CITY_HOMES.harborView,
+        temperament: 'hotheaded',
+        familyGroup: 'harbor-brothers',
         routine: [
           {
             phase: 'day',
@@ -619,9 +701,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Out buying reading glasses and tea before heading back home.',
         voice: 'Charon',
         voiceStyle: 'Calm, thoughtful older gentleman speaking English warmly',
-        greeting: 'Peace be upon you. Nothing beats quiet weather before the afternoon rush hits.',
-        quickPrompts: ['How is your day?', 'Walk with me!', 'Quiet afternoon?'],
+        greeting: 'Hello! How are you today?',
+        quickPrompts: ['Doing well!', 'Quiet morning?', 'Walk with me'],
         home: CITY_HOMES.sunsetVillas,
+        temperament: 'warm',
+        familyGroup: 'sunset-family',
         routine: [
           {
             phase: 'day',
@@ -665,9 +749,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Stepped out of a stressful 12-hour hospital shift for coffee before going home.',
         voice: 'Charon',
         voiceStyle: 'Warm, tired male doctor speaking English calmly',
-        greeting: 'Phew, finally stepping out for air—been inside the ER since sunrise and really need coffee.',
-        quickPrompts: ['Rough shift, doc?', 'Coffee break?', 'Need a ride home?'],
+        greeting: 'Hey... just off shift.',
+        quickPrompts: ['Rough shift?', 'Need coffee?', 'Want a ride?'],
         home: CITY_HOMES.downtownLofts,
+        temperament: 'calm',
+        friendGroup: 'downtown_mates',
         routine: [
           {
             phase: 'day',
@@ -711,9 +797,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Running errands for fresh supplies before the dinner rush starts.',
         voice: 'Kore',
         voiceStyle: 'Warm, lively female cook speaking English quickly',
-        greeting: 'Whew, barely caught my breath—dinner prep starts in twenty minutes and I am still across town!',
-        quickPrompts: ['Busy kitchen?', 'Need a fast lift?', 'Take it easy!'],
+        greeting: 'Hi! Running super late.',
+        quickPrompts: ['Late for work?', 'Need a fast lift?', 'Good luck!'],
         home: CITY_HOMES.palmHeights,
+        temperament: 'hotheaded',
+        friendGroup: 'night_crowd',
         routine: [
           {
             phase: 'day',
@@ -758,9 +846,11 @@ export function createNpcPersona(role: NpcRole, index: number): NpcPersona {
         lifeSituation: 'Barley woke up after working until 3 AM, hunting for strong coffee before soundcheck.',
         voice: 'Puck',
         voiceStyle: 'Relaxed, sleepy cool guy speaking English casually',
-        greeting: 'Yo... barely woke up twenty minutes ago after working until 3 AM. Really need strong coffee.',
-        quickPrompts: ['Rough night?', 'Need a ride?', 'Working tonight?'],
+        greeting: 'Yo... barely woke up.',
+        quickPrompts: ['Rough night?', 'Need coffee?', 'Working tonight?'],
         home: CITY_HOMES.eastsideTowers,
+        temperament: 'hotheaded',
+        friendGroup: 'night_crowd',
         routine: [
           {
             phase: 'day',

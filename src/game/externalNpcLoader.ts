@@ -23,7 +23,7 @@ export type NpcRole =
   | 'cashier'
   | 'dj';
 
-export type NpcAnimState = 'idle' | 'walk' | 'run' | 'drive' | 'sit';
+export type NpcAnimState = 'idle' | 'walk' | 'run' | 'drive' | 'sit' | 'fight';
 
 export interface ExternalNpcInstance {
   root: THREE.Group;
@@ -44,6 +44,7 @@ interface NpcTemplate {
     run: THREE.AnimationClip;
     drive: THREE.AnimationClip;
     sit: THREE.AnimationClip;
+    fight: THREE.AnimationClip;
   };
 }
 
@@ -289,6 +290,154 @@ function buildSeatedChairClip(
   return new THREE.AnimationClip('sit', 1.0, tracks);
 }
 
+/**
+ * Solves an alternating left/right street-fight jab/guard loop in character world space.
+ */
+function buildFightClip(
+  model: THREE.Object3D,
+  idleClip: THREE.AnimationClip
+): THREE.AnimationClip {
+  const boneNames = [
+    'Hips',
+    'Spine',
+    'Spine1',
+    'Head',
+    'LeftArm',
+    'LeftForeArm',
+    'RightArm',
+    'RightForeArm',
+    'LeftUpLeg',
+    'LeftLeg',
+    'RightUpLeg',
+    'RightLeg',
+  ];
+
+  const boneMap = new Map<string, THREE.Object3D>();
+  model.traverse((obj) => {
+    if (boneNames.includes(obj.name)) {
+      boneMap.set(obj.name, obj);
+    }
+  });
+
+  const baseIdleQuats = new Map<string, THREE.Quaternion>();
+  for (const name of boneNames) {
+    const bone = boneMap.get(name);
+    if (!bone) continue;
+    const track = idleClip.tracks.find((t) => t.name === `${name}.quaternion`);
+    if (track && track.values.length >= 4) {
+      baseIdleQuats.set(
+        name,
+        new THREE.Quaternion(track.values[0], track.values[1], track.values[2], track.values[3])
+      );
+    } else {
+      baseIdleQuats.set(name, bone.quaternion.clone());
+    }
+  }
+
+  const savedQuats = new Map<string, THREE.Quaternion>();
+  for (const name of boneNames) {
+    const bone = boneMap.get(name);
+    if (bone) savedQuats.set(name, bone.quaternion.clone());
+  }
+
+  const poseBuffers = new Map<string, number[]>();
+  for (const name of boneNames) {
+    if (boneMap.has(name)) poseBuffers.set(name, []);
+  }
+
+  const applyWorldDelta = (name: string, euler: [number, number, number]) => {
+    const bone = boneMap.get(name);
+    if (!bone || !bone.parent) return;
+    model.updateMatrixWorld(true);
+    const parentWorldQ = new THREE.Quaternion();
+    bone.parent.getWorldQuaternion(parentWorldQ);
+    const boneWorldQ = new THREE.Quaternion();
+    bone.getWorldQuaternion(boneWorldQ);
+    const deltaQ = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(euler[0], euler[1], euler[2], 'XYZ')
+    );
+    const targetWorldQ = deltaQ.multiply(boneWorldQ);
+    bone.quaternion.copy(parentWorldQ).invert().multiply(targetWorldQ);
+    model.updateMatrixWorld(true);
+  };
+
+  const sampleKeyframe = (deltas: Record<string, [number, number, number]>) => {
+    for (const name of boneNames) {
+      const bone = boneMap.get(name);
+      const base = baseIdleQuats.get(name);
+      if (bone && base) bone.quaternion.copy(base);
+    }
+    model.updateMatrixWorld(true);
+    for (const name of boneNames) {
+      const d = deltas[name];
+      if (d) applyWorldDelta(name, d);
+    }
+    for (const name of boneNames) {
+      const bone = boneMap.get(name);
+      const buf = poseBuffers.get(name);
+      if (bone && buf) {
+        const q = bone.quaternion;
+        buf.push(q.x, q.y, q.z, q.w);
+      }
+    }
+  };
+
+  const guardBase: Record<string, [number, number, number]> = {
+    Hips: [0, 0.16, 0],
+    Spine: [0.1, -0.08, 0],
+    Head: [-0.06, -0.06, 0],
+    LeftUpLeg: [-0.22, 0.12, 0.08],
+    LeftLeg: [0.28, 0, 0],
+    RightUpLeg: [0.14, -0.1, -0.08],
+    RightLeg: [0.22, 0, 0],
+    LeftArm: [-0.95, 0.25, 0.22],
+    LeftForeArm: [-1.15, 0.15, 0],
+    RightArm: [-0.9, -0.25, -0.22],
+    RightForeArm: [-1.15, -0.15, 0],
+  };
+
+  const leftPunch: Record<string, [number, number, number]> = {
+    ...guardBase,
+    Spine: [0.14, -0.34, 0],
+    LeftArm: [-1.45, -0.1, 0.05],
+    LeftForeArm: [-0.15, 0, 0],
+    RightArm: [-0.95, -0.32, -0.25],
+    RightForeArm: [-1.25, -0.2, 0],
+  };
+
+  const rightPunch: Record<string, [number, number, number]> = {
+    ...guardBase,
+    Spine: [0.14, 0.34, 0],
+    RightArm: [-1.48, 0.1, -0.05],
+    RightForeArm: [-0.12, 0, 0],
+    LeftArm: [-0.95, 0.32, 0.25],
+    LeftForeArm: [-1.25, 0.2, 0],
+  };
+
+  sampleKeyframe(guardBase);
+  sampleKeyframe(leftPunch);
+  sampleKeyframe(guardBase);
+  sampleKeyframe(rightPunch);
+  sampleKeyframe(guardBase);
+
+  const times = [0, 0.18, 0.36, 0.56, 0.76];
+  const tracks: THREE.KeyframeTrack[] = [];
+  for (const name of boneNames) {
+    const buf = poseBuffers.get(name);
+    if (buf && buf.length === times.length * 4) {
+      tracks.push(new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, times, buf));
+    }
+  }
+
+  for (const [name, q] of savedQuats.entries()) {
+    const bone = boneMap.get(name);
+    if (bone) bone.quaternion.copy(q);
+  }
+  model.updateMatrixWorld(true);
+
+  return new THREE.AnimationClip('fight', 0.76, tracks);
+}
+
 async function buildTemplate(
   rig: NpcBaseRig,
   maxAnisotropy: number
@@ -353,6 +502,7 @@ async function buildTemplate(
   const runClip = sanitizeInPlaceClip(runG.animations[0], 'run');
   const driveClip = buildSeatedDrivingClip(model, idleClip);
   const sitClip = buildSeatedChairClip(model, idleClip);
+  const fightClip = buildFightClip(model, idleClip);
 
   return {
     rig,
@@ -364,6 +514,7 @@ async function buildTemplate(
       run: runClip,
       drive: driveClip,
       sit: sitClip,
+      fight: fightClip,
     },
   };
 }
@@ -666,6 +817,7 @@ export async function spawnExternalNpcInstance(
     run: mixer.clipAction(template.clips.run),
     drive: mixer.clipAction(template.clips.drive),
     sit: mixer.clipAction(template.clips.sit),
+    fight: mixer.clipAction(template.clips.fight),
   };
 
   // Measure height in standing idle pose so feet sit flush at y = 0
