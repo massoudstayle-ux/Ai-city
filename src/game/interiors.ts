@@ -1488,6 +1488,7 @@ export function buildCityInteriors(
     // Spawn 2 Uniformed Staff + 3-4 Living Shopping/Dining Customers inside the room
     const { staff, customers } = buildStaffAndCustomerPersonas(spec.venueId, spec.kind, nameEn);
     const actors: InteriorActor[] = [];
+    const seatOccupiedBy = new Map<string, string>();
 
     const queuePoints = [
       { x: cx - 1.2, z: cz + counterZ + 1.3, heading: Math.PI },
@@ -1658,13 +1659,6 @@ export function buildCityInteriors(
       const ax = cx + (cIdx - 1.5) * 2.1;
       const az = cz + 5.2 - (cIdx % 2) * 1.4;
       spawnActor(cp, 'customer', ax, az, Math.PI, cIdx);
-    });
-
-    const seatOccupiedBy = new Map<string, string>();
-    actors.forEach((a) => {
-      if (a.assignedSeatId) {
-        seatOccupiedBy.set(a.assignedSeatId, a.id);
-      }
     });
 
     rooms.set(spec.venueId, {
