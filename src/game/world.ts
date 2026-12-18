@@ -27,6 +27,21 @@ export interface BuildCityWorldOptions {
   onExternalAssetProgress?: (done: number, total: number, label: string) => void;
 }
 
+export type TrafficSignalAspect = 'green' | 'amber' | 'red';
+
+export function getTrafficSignalState(elapsed: number): {
+  ns: TrafficSignalAspect;
+  ew: TrafficSignalAspect;
+} {
+  const t = ((elapsed % 16) + 16) % 16;
+  if (t < 6.2) return { ns: 'green', ew: 'red' };
+  if (t < 7.8) return { ns: 'amber', ew: 'red' };
+  if (t < 8.2) return { ns: 'red', ew: 'red' };
+  if (t < 14.4) return { ns: 'red', ew: 'green' };
+  if (t < 15.8) return { ns: 'red', ew: 'amber' };
+  return { ns: 'red', ew: 'red' };
+}
+
 export interface CityWorld {
   buildings: BuildingCollider[];
   props: CircleCollider[];
@@ -47,6 +62,7 @@ export interface CityWorld {
   nightclubGlowMaterials: THREE.MeshStandardMaterial[];
   signMaterials: THREE.MeshStandardMaterial[];
   assetsReadyPromise: Promise<void>;
+  updateTrafficLights: (elapsed: number) => void;
   getDistrictName: (x: number, z: number) => string;
   dispose: () => void;
 }
@@ -1293,12 +1309,12 @@ export function buildCityWorld(
     { id: 'blvd-e2', x: 7.4, y: 0.144, z: 24.5, heading: -Math.PI / 2, seatY: 0.425 },
     { id: 'blvd-w1', x: -7.4, y: 0.144, z: 15.5, heading: Math.PI / 2, seatY: 0.425 },
     { id: 'blvd-w2', x: -7.4, y: 0.144, z: 24.5, heading: Math.PI / 2, seatY: 0.425 },
-    // Outdoor patio seating by cafes & restaurants
-    { id: 'patio-cafe-main-1', x: 14.2, y: 0.16, z: 65.4, heading: 0, seatY: 0.425 },
-    { id: 'patio-cafe-main-2', x: 23.0, y: 0.16, z: 65.6, heading: Math.PI, seatY: 0.425 },
-    { id: 'patio-rest-main-1', x: -24.6, y: 0.16, z: 66.6, heading: Math.PI, seatY: 0.425 },
-    { id: 'patio-rest-diner-1', x: 62.4, y: 0.16, z: -13.6, heading: 0, seatY: 0.425 },
-    { id: 'patio-cafe-beach-1', x: -60.0, y: 0.16, z: 26.0, heading: Math.PI, seatY: 0.425 }
+    // Outdoor patio seating positioned cleanly along open forecourt edges (clear of GLB cafe tables)
+    { id: 'patio-cafe-main-1', x: 11.4, y: 0.16, z: 68.0, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-cafe-main-2', x: 25.0, y: 0.16, z: 68.0, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-rest-main-1', x: -26.4, y: 0.16, z: 68.0, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-rest-diner-1', x: 56.8, y: 0.16, z: -12.4, heading: Math.PI, seatY: 0.425 },
+    { id: 'patio-cafe-beach-1', x: -52.4, y: 0.16, z: 27.8, heading: Math.PI, seatY: 0.425 }
   );
 
   // 6. Realistic Multi-Frond Palm Trees (InstancedMesh)
@@ -1431,56 +1447,109 @@ export function buildCityWorld(
   bulbInst.computeBoundingSphere();
   scene.add(poleInst, bulbInst);
 
-  // 7b. Intersection Traffic Lights (InstancedMesh)
+  // 7b. Intersection Traffic Lights (Dynamic NS & EW 3-Color Signals)
   const tlCoords = [-80, -40, 0, 40, 80];
-  const tlTransforms: THREE.Matrix4[] = [];
+  const tlNsTransforms: THREE.Matrix4[] = [];
+  const tlEwTransforms: THREE.Matrix4[] = [];
   for (const rx of tlCoords) {
     for (const rz of tlCoords) {
+      // North-South facing poles
       dummy.position.set(rx - 6.55, 0.14, rz - 6.55);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.setScalar(1);
       dummy.updateMatrix();
-      tlTransforms.push(dummy.matrix.clone());
+      tlNsTransforms.push(dummy.matrix.clone());
       props.push({ x: rx - 6.55, z: rz - 6.55, radius: 0.25, kind: 'pole' });
 
       dummy.position.set(rx + 6.55, 0.14, rz + 6.55);
       dummy.rotation.set(0, Math.PI, 0);
       dummy.updateMatrix();
-      tlTransforms.push(dummy.matrix.clone());
+      tlNsTransforms.push(dummy.matrix.clone());
       props.push({ x: rx + 6.55, z: rz + 6.55, radius: 0.25, kind: 'pole' });
+
+      // East-West facing poles
+      dummy.position.set(rx + 6.55, 0.14, rz - 6.55);
+      dummy.rotation.set(0, -Math.PI / 2, 0);
+      dummy.updateMatrix();
+      tlEwTransforms.push(dummy.matrix.clone());
+      props.push({ x: rx + 6.55, z: rz - 6.55, radius: 0.25, kind: 'pole' });
+
+      dummy.position.set(rx - 6.55, 0.14, rz + 6.55);
+      dummy.rotation.set(0, Math.PI / 2, 0);
+      dummy.updateMatrix();
+      tlEwTransforms.push(dummy.matrix.clone());
+      props.push({ x: rx - 6.55, z: rz + 6.55, radius: 0.25, kind: 'pole' });
     }
   }
+  const tlAllTransforms = [...tlNsTransforms, ...tlEwTransforms];
   const tlPost = new THREE.CylinderGeometry(0.09, 0.12, 5.4, 8).translate(0, 2.7, 0);
   const tlArm = new THREE.CylinderGeometry(0.065, 0.08, 3.2, 8).rotateZ(Math.PI / 2).translate(1.6, 5.25, 0);
-  const tlBox = new THREE.BoxGeometry(0.32, 0.88, 0.28).translate(2.55, 5.05, 0);
+  const tlBox = new THREE.BoxGeometry(0.32, 0.96, 0.3).translate(2.55, 5.05, 0);
   const tlPostGeo = mergeSimpleGeometries([tlPost, tlArm, tlBox]);
-  const tlPostInst = new THREE.InstancedMesh(tlPostGeo, poleMat, tlTransforms.length);
-
-  const tlGreenGeo = new THREE.SphereGeometry(0.09, 8, 6).translate(2.55, 4.78, 0.13);
-  const tlRedGeo = new THREE.SphereGeometry(0.09, 8, 6).translate(2.55, 5.3, -0.13);
-  const tlGreenMesh = new THREE.InstancedMesh(
-    tlGreenGeo,
-    new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22c55e, emissiveIntensity: 1.5 }),
-    tlTransforms.length
-  );
-  const tlRedMesh = new THREE.InstancedMesh(
-    tlRedGeo,
-    new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 1.5 }),
-    tlTransforms.length
-  );
-
-  tlTransforms.forEach((m, i) => {
-    tlPostInst.setMatrixAt(i, m);
-    tlGreenMesh.setMatrixAt(i, m);
-    tlRedMesh.setMatrixAt(i, m);
-  });
+  const tlPostInst = new THREE.InstancedMesh(tlPostGeo, poleMat, tlAllTransforms.length);
+  tlAllTransforms.forEach((m, i) => tlPostInst.setMatrixAt(i, m));
   tlPostInst.instanceMatrix.needsUpdate = true;
-  tlGreenMesh.instanceMatrix.needsUpdate = true;
-  tlRedMesh.instanceMatrix.needsUpdate = true;
   tlPostInst.computeBoundingSphere();
-  tlGreenMesh.computeBoundingSphere();
-  tlRedMesh.computeBoundingSphere();
-  scene.add(tlPostInst, tlGreenMesh, tlRedMesh);
+  scene.add(tlPostInst);
+
+  const makeBulbPairGeo = (yPos: number) =>
+    mergeSimpleGeometries([
+      new THREE.SphereGeometry(0.085, 8, 6).translate(2.55, yPos, 0.14),
+      new THREE.SphereGeometry(0.085, 8, 6).translate(2.55, yPos, -0.14),
+    ]);
+
+  const tlRedGeo = makeBulbPairGeo(5.33);
+  const tlAmberGeo = makeBulbPairGeo(5.05);
+  const tlGreenGeo = makeBulbPairGeo(4.77);
+
+  const nsRedMat = new THREE.MeshStandardMaterial({ color: 0x3f1215, emissive: 0xef4444, emissiveIntensity: 0.08 });
+  const nsAmberMat = new THREE.MeshStandardMaterial({ color: 0x452b09, emissive: 0xf59e0b, emissiveIntensity: 0.08 });
+  const nsGreenMat = new THREE.MeshStandardMaterial({ color: 0x0e3b1e, emissive: 0x22c55e, emissiveIntensity: 2.2 });
+
+  const ewRedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 2.2 });
+  const ewAmberMat = new THREE.MeshStandardMaterial({ color: 0x452b09, emissive: 0xf59e0b, emissiveIntensity: 0.08 });
+  const ewGreenMat = new THREE.MeshStandardMaterial({ color: 0x0e3b1e, emissive: 0x22c55e, emissiveIntensity: 0.08 });
+
+  const addSignalMesh = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.MeshStandardMaterial,
+    matsList: THREE.Matrix4[]
+  ) => {
+    const inst = new THREE.InstancedMesh(geo, mat, matsList.length);
+    matsList.forEach((m, i) => inst.setMatrixAt(i, m));
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+    scene.add(inst);
+  };
+
+  addSignalMesh(tlRedGeo, nsRedMat, tlNsTransforms);
+  addSignalMesh(tlAmberGeo, nsAmberMat, tlNsTransforms);
+  addSignalMesh(tlGreenGeo, nsGreenMat, tlNsTransforms);
+  addSignalMesh(tlRedGeo, ewRedMat, tlEwTransforms);
+  addSignalMesh(tlAmberGeo, ewAmberMat, tlEwTransforms);
+  addSignalMesh(tlGreenGeo, ewGreenMat, tlEwTransforms);
+
+  let lastTlKey = '';
+  const updateTrafficLights = (elapsed: number) => {
+    const state = getTrafficSignalState(elapsed);
+    const key = `${state.ns}:${state.ew}`;
+    if (key === lastTlKey) return;
+    lastTlKey = key;
+
+    nsRedMat.emissiveIntensity = state.ns === 'red' ? 2.4 : 0.08;
+    nsRedMat.color.setHex(state.ns === 'red' ? 0xef4444 : 0x3f1215);
+    nsAmberMat.emissiveIntensity = state.ns === 'amber' ? 2.4 : 0.08;
+    nsAmberMat.color.setHex(state.ns === 'amber' ? 0xf59e0b : 0x452b09);
+    nsGreenMat.emissiveIntensity = state.ns === 'green' ? 2.4 : 0.08;
+    nsGreenMat.color.setHex(state.ns === 'green' ? 0x22c55e : 0x0e3b1e);
+
+    ewRedMat.emissiveIntensity = state.ew === 'red' ? 2.4 : 0.08;
+    ewRedMat.color.setHex(state.ew === 'red' ? 0xef4444 : 0x3f1215);
+    ewAmberMat.emissiveIntensity = state.ew === 'amber' ? 2.4 : 0.08;
+    ewAmberMat.color.setHex(state.ew === 'amber' ? 0xf59e0b : 0x452b09);
+    ewGreenMat.emissiveIntensity = state.ew === 'green' ? 2.4 : 0.08;
+    ewGreenMat.color.setHex(state.ew === 'green' ? 0x22c55e : 0x0e3b1e);
+  };
 
   // 7c. Urban Sidewalk Furniture: Fire Hydrants, Park Benches, Bus Stop Shelters
   if (hydrantPositions.length > 0) {
@@ -1702,6 +1771,7 @@ export function buildCityWorld(
     nightclubGlowMaterials,
     signMaterials,
     assetsReadyPromise: externalCity.readyPromise,
+    updateTrafficLights,
     getDistrictName,
     dispose: () => {
       worldDisposed = true;

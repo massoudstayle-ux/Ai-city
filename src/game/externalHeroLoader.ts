@@ -302,12 +302,12 @@ function buildSeatedBenchClip(
 
   const hipsTrack = idleClip.tracks.find((t) => t.name === 'Hips.position');
   const standHipY = hipsTrack && hipsTrack.values.length >= 2 ? hipsTrack.values[1] : 0.96;
-  const sitHipY = standHipY * 0.49;
+  const sitHipY = Math.max(0.47, standHipY * 0.505);
   tracks.push(
     new THREE.VectorKeyframeTrack(
       'Hips.position',
       [0, 1.3, 2.6],
-      [0, sitHipY, 0, 0, sitHipY + 0.008, 0, 0, sitHipY, 0]
+      [0, sitHipY, -0.02, 0, sitHipY + 0.006, -0.02, 0, sitHipY, -0.02]
     )
   );
 

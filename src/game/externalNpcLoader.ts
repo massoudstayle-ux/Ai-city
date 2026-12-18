@@ -256,6 +256,17 @@ function buildSeatedChairClip(
   applyWorldDelta('RightForeArm', [-0.62, -0.08, 0]);
 
   const tracks: THREE.KeyframeTrack[] = [];
+  const hipsTrack = idleClip.tracks.find((t) => t.name === 'Hips.position');
+  const standHipY = hipsTrack && hipsTrack.values.length >= 2 ? hipsTrack.values[1] : 0.96;
+  const sitHipY = Math.max(0.47, standHipY * 0.505);
+  tracks.push(
+    new THREE.VectorKeyframeTrack(
+      'Hips.position',
+      [0, 1],
+      [0, sitHipY, -0.02, 0, sitHipY, -0.02]
+    )
+  );
+
   for (const name of boneNames) {
     const bone = boneMap.get(name);
     if (!bone) continue;

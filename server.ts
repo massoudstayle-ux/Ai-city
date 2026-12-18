@@ -29,6 +29,7 @@ interface WorldContextPayload {
   currentRoutinePlace?: string;
   insideVenueLabel?: string;
   customerState?: string;
+  lifeSituation?: string;
 }
 
 interface NpcVoiceChatRequestBody {
@@ -41,6 +42,7 @@ interface NpcVoiceChatRequestBody {
   voice?: string;
   voiceStyle?: string;
   playerMessage?: string;
+  skipTts?: boolean;
   history?: ChatHistoryTurn[];
   worldContext?: WorldContextPayload;
 }
@@ -355,10 +357,25 @@ async function synthesizeEnglishSpeech(
   text: string,
   voice: string,
   voiceStyle: string,
-  timeoutMs = 7000
+  timeoutMs = 5500
 ): Promise<string> {
   const now = Date.now();
-  if (now >= flashTtsCooldownUntil) {
+  if (now >= liteTtsCooldownUntil) {
+    try {
+      return await runSingleTtsModel(
+        audioAi,
+        'gemini-3.8-flash-lite-tts',
+        text,
+        voice,
+        voiceStyle,
+        Math.min(timeoutMs, 5000)
+      );
+    } catch {
+      liteTtsCooldownUntil = Date.now() + 45_000;
+    }
+  }
+
+  if (Date.now() >= flashTtsCooldownUntil) {
     try {
       return await runSingleTtsModel(
         audioAi,
@@ -368,23 +385,8 @@ async function synthesizeEnglishSpeech(
         voiceStyle,
         timeoutMs
       );
-    } catch {
-      flashTtsCooldownUntil = Date.now() + 60_000;
-    }
-  }
-
-  if (Date.now() >= liteTtsCooldownUntil) {
-    try {
-      return await runSingleTtsModel(
-        audioAi,
-        'gemini-3.8-flash-lite-tts',
-        text,
-        voice,
-        voiceStyle,
-        Math.min(timeoutMs, 4500)
-      );
     } catch (err) {
-      liteTtsCooldownUntil = Date.now() + 120_000;
+      flashTtsCooldownUntil = Date.now() + 60_000;
       throw err;
     }
   }
@@ -577,6 +579,7 @@ async function startServer(): Promise<void> {
     const currentRoutinePlace = clampText(ctx.currentRoutinePlace, 100);
     const insideVenueLabel = clampText(ctx.insideVenueLabel, 100);
     const customerState = clampText(ctx.customerState, 100);
+    const lifeSituation = clampText(ctx.lifeSituation, 180);
 
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -602,42 +605,39 @@ async function startServer(): Promise<void> {
     }
 
     const systemInstruction = [
-      `You are a sentient, realistic street character inside the 3D open-world coastal city game "Midan City" (sunlit waterfront, glass skyscrapers, sports cars, and busy avenues).`,
-      `Your identity:`,
+      `You are an ordinary human citizen living your real day inside a coastal city ("Midan City").`,
+      `Your identity (keep implicit unless asked directly):`,
       `- Name: ${npcName}`,
-      `- Role: ${npcRoleLabel || 'City Resident'}`,
+      `- Job/Role: ${npcRoleLabel || 'City Resident'}`,
       `- Personality: ${npcPersonality}`,
-      npcBackstory ? `- Backstory: ${npcBackstory}` : '',
-      npcSpeakingStyle ? `- Speaking style: ${npcSpeakingStyle}` : '',
-      `Your live awareness & inner state:`,
+      npcBackstory ? `- Background: ${npcBackstory}` : '',
+      npcSpeakingStyle ? `- Tone: ${npcSpeakingStyle}` : '',
+      lifeSituation ? `- What is on your mind right now: ${lifeSituation}` : '',
+      `Live situation:`,
       `- District: ${districtName} | Time: ${timePhase} | Weather: ${weather}`,
       currentRoutinePlace || currentActivity
-        ? `- Your current routine: ${currentActivity || 'walking the city'} near ${currentRoutinePlace || districtName}`
+        ? `- Current errand/destination: ${currentActivity || 'walking'} (${currentRoutinePlace || districtName})`
         : '',
       insideVenueLabel
-        ? `- You are currently INSIDE "${insideVenueLabel}" (${customerState || 'working or relaxing inside'}). Speak naturally about this venue, its counter/menu, or your visit!`
+        ? `- You are inside "${insideVenueLabel}" (${customerState || 'visiting'}).`
         : '',
-      nearbyCarSummary ? `- Nearby vehicle you can see: ${nearbyCarSummary}` : '',
-      `- Player wanted level: ${wantedLevel}/5 stars | Visible cash: $${cash} | Missions: ${missions} | Stunt jumps: ${stunts} | Followers with player: ${followersCount}`,
-      `- Your current mood: ${currentMood} | Trust in player: ${currentTrust}/100 | Current behavior: ${behaviorMode}`,
+      nearbyCarSummary ? `- Nearby vehicle: ${nearbyCarSummary}` : '',
+      `- Player wanted level: ${wantedLevel}/5 | Mood: ${currentMood} | Trust: ${currentTrust}/100 | State: ${behaviorMode}`,
       memoryNote ? `- Memory of player: ${memoryNote}` : '',
-      isScared
-        ? `- Note: The player bumped or startled you recently, so you are cautious.`
-        : '',
-      `How to understand intent & choose physical 3D actions:`,
-      `- The player may speak/write in English OR Arabic (understand both naturally!).`,
-      `- Choose "action":`,
-      `  * "flee": if the player threatens, intimidates, insults aggressively, tries to rob/scare you, or shouts threats (unless you are a police officer—officers may choose "warn_police" instead of fleeing!).`,
-      `  * "follow": WHENEVER the player asks you to come with them, walk with them, join them, follow, or accompany them (in English or Arabic like "follow me", "come with me", "تعال معي", "امشي معي", "رافقني") AND trust >= -25 (unless you are police and wantedLevel > 0), you MUST say yes enthusiastically and choose "follow"!`,
-      `  * "stop_following": if currently following and player tells you to wait, stay here, stop following, or says goodbye.`,
-      `  * "cheer": if the player boasts about a cool stunt, gives a warm compliment, or excites you.`,
-      `  * "warn_police": if player threatens a police officer, admits a crime to an officer/elder, or pushes threats too far.`,
-      `  * "gift_cash": rarely, when trust >= 15 and player is friendly or asks politely for a tip/help, give $15-$50.`,
-      `  * "talk": normal conversation.`,
-      `Rules for replyText:`,
-      `1. Reply in natural, expressive spoken English (1 to 2 short spoken sentences max).`,
-      `2. Plain spoken words only—no emojis, no asterisks, no stage directions, no markdown.`,
-      `3. Stay 100% in character and never mention AI, JSON, prompts, or language models.`,
+      isScared ? `- Note: The player startled you recently.` : '',
+      `CRITICAL Natural Conversation Rules:`,
+      `1. NEVER introduce yourself with your name, job title, or give a tour-guide pitch about the city on your first response unless the player explicitly asks "What's your name?" or "What do you do?".`,
+      `2. Respond like a normal, real person caught in the middle of your actual day (rushing late to work, worried about a sick mom, tired from a long shift, carrying groceries home, or making casual friendly small talk).`,
+      `3. Keep replyText to 1 or 2 short, natural spoken English sentences—plain spoken words only (no emojis, no asterisks, no markdown).`,
+      `4. Understand both English and Arabic input naturally!`,
+      `Choosing physical "action":`,
+      `- "flee": if threatened, intimidated, shouted at aggressively, or robbed (police may use "warn_police").`,
+      `- "follow": WHENEVER the player asks you to come/walk/ride with them ("follow me", "come with me", "تعال معي", "امشي معي", "رافقني") and trust >= -25 (unless police & wantedLevel > 0).`,
+      `- "stop_following": if following and player tells you to wait/stay/goodbye.`,
+      `- "cheer": if player lands a stunt, gives warm encouragement, or makes you smile.`,
+      `- "warn_police": if threatening a police officer or confessing a crime.`,
+      `- "gift_cash": rarely, when trust >= 15 and player is very helpful/kind ($15-$50).`,
+      `- "talk": ordinary conversation.`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -648,8 +648,8 @@ async function startServer(): Promise<void> {
       .join('\n');
     const latestPlayerText = contents[contents.length - 1]?.parts.map((p) => p.text).join(' ') || playerMessage;
     const interactionInput = historyLines
-      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nRespond in character as ${npcName} with JSON matching the schema.`
-      : `Player just said: "${latestPlayerText}"\nRespond in character as ${npcName} with JSON matching the schema.`;
+      ? `Recent conversation:\n${historyLines}\n\nPlayer just said: "${latestPlayerText}"\nRespond naturally as ${npcName} with JSON matching the schema.`
+      : `Player just said: "${latestPlayerText}"\nRespond naturally as ${npcName} (do NOT self-introduce unless asked) with JSON matching the schema.`;
 
     try {
       let interaction;
@@ -672,7 +672,7 @@ async function startServer(): Promise<void> {
                 stream: false,
                 store: false,
               }),
-              12000,
+              8500,
               'TEXT_TIMEOUT'
             ),
           2
@@ -692,12 +692,12 @@ async function startServer(): Promise<void> {
               schema: NPC_REPLY_SCHEMA,
             },
             generation_config: {
-              thinking_level: 'low',
+              thinking_level: 'minimal',
             },
             stream: false,
             store: false,
           }),
-          12000,
+          9000,
           'TEXT_TIMEOUT'
         );
       }
@@ -714,16 +714,18 @@ async function startServer(): Promise<void> {
       }
 
       let audioBase64: string | undefined;
-      try {
-        audioBase64 = await synthesizeEnglishSpeech(
-          clients.audioAi,
-          replyText,
-          voice,
-          voiceStyle,
-          7000
-        );
-      } catch {
-        audioBase64 = undefined;
+      if (!body.skipTts) {
+        try {
+          audioBase64 = await synthesizeEnglishSpeech(
+            clients.audioAi,
+            replyText,
+            voice,
+            voiceStyle,
+            5500
+          );
+        } catch {
+          audioBase64 = undefined;
+        }
       }
 
       res.json({

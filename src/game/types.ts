@@ -163,6 +163,7 @@ export interface NpcChatTarget {
   currentRoutinePlace?: string;
   insideVenueLabel?: string;
   customerState?: string;
+  lifeSituation?: string;
 }
 
 export interface GameHudState {

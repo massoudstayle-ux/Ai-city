@@ -32,13 +32,13 @@ import {
   setExternalNpcAnimState,
   spawnExternalNpcInstance,
 } from './externalNpcLoader';
-import { NpcPersona, createNpcPersona, getRoutineSlotForPhase } from './npcPersonas';
+import { NpcPersona, createNpcPersona, getRoutineScheduleForPhase } from './npcPersonas';
 import { createContactShadowTexture } from './textures';
 import {
   upgradeVehicleWithExternalGlb,
   clearExternalVehicleCache,
 } from './externalVehicleLoader';
-import { CityWorld, buildCityWorld } from './world';
+import { CityWorld, buildCityWorld, getTrafficSignalState } from './world';
 import {
   InteriorActor,
   InteriorDoorPortal,
@@ -84,6 +84,7 @@ interface VehicleActor {
   aiAxis: 'x' | 'z';
   aiDir: 1 | -1;
   aiTargetSpeed: number;
+  aiTurnCooldown: number;
   stunTimer: number;
   sirenPhase: number;
   hasTransparentCabin: boolean;
@@ -120,6 +121,7 @@ interface PedActor {
   glanceTimer: number;
   fleeAngle: number;
   routinePhase: 'day' | 'sunset' | 'night' | '';
+  routineStepIndex: number;
   routineVenueId: string;
   routineVenueLabel: string;
   routineTargetX: number;
@@ -128,6 +130,11 @@ interface PedActor {
   routineDwellTimer: number;
   routineActivityAr: string;
   routineActivityEn: string;
+  avoidSide: 1 | -1;
+  avoidTimer: number;
+  stuckTimer: number;
+  lastCheckX: number;
+  lastCheckZ: number;
   ridingVehicle: VehicleActor | null;
   ridingState: 'none' | 'boarding' | 'seated';
   boardingTimer: number;
@@ -752,7 +759,8 @@ export class GameEngine {
         aiDriven: cfg.ai,
         aiAxis: cfg.axis,
         aiDir: cfg.dir,
-        aiTargetSpeed: 12 + (idx % 3) * 2.2,
+        aiTargetSpeed: 12 + (idx % 3) * 2.0,
+        aiTurnCooldown: 0,
         stunTimer: 0,
         sirenPhase: idx * 1.3,
         hasTransparentCabin: true,
@@ -924,6 +932,7 @@ export class GameEngine {
         glanceTimer: 0,
         fleeAngle: 0,
         routinePhase: '',
+        routineStepIndex: 0,
         routineVenueId: '',
         routineVenueLabel: '',
         routineTargetX: x,
@@ -932,12 +941,17 @@ export class GameEngine {
         routineDwellTimer: 20,
         routineActivityAr: '',
         routineActivityEn: '',
+        avoidSide: i % 2 === 0 ? 1 : -1,
+        avoidTimer: 0,
+        stuckTimer: 0,
+        lastCheckX: x,
+        lastCheckZ: z,
         ridingVehicle: null,
         ridingState: 'none',
         boardingTimer: 0,
         seatIndex: 0,
       };
-      this.assignPedRoutine(pedActor, initialPhase);
+      this.assignPedRoutine(pedActor, initialPhase, 0);
       this.peds.push(pedActor);
 
       const pedPromise = spawnExternalNpcInstance(role, maxAnisotropy, {
@@ -969,32 +983,53 @@ export class GameEngine {
     return promises;
   }
 
-  private assignPedRoutine(ped: PedActor, phase: 'day' | 'sunset' | 'night'): void {
-    const slot = getRoutineSlotForPhase(ped.persona, phase);
-    const venue =
-      (slot.venueId
-        ? this.world.venues.find((v) => v.id === slot.venueId)
-        : this.world.venues.find((v) => v.kind === slot.venueKind)) ??
-      this.world.venues[0];
+  private assignPedRoutine(
+    ped: PedActor,
+    phase: 'day' | 'sunset' | 'night',
+    stepIndex = 0
+  ): void {
+    const schedule = getRoutineScheduleForPhase(ped.persona, phase);
+    const safeIdx = ((stepIndex % schedule.length) + schedule.length) % schedule.length;
+    const slot = schedule[safeIdx];
+
     const spreadAng = ped.index * 1.47;
-    const spreadR = 1.1 + (ped.index % 3) * 0.55;
-    const targetX = venue
-      ? venue.courtyardX + Math.cos(spreadAng) * spreadR
-      : ped.x;
-    const targetZ = venue
-      ? venue.courtyardZ + Math.sin(spreadAng) * spreadR
-      : ped.z;
+    const spreadR = 0.8 + (ped.index % 3) * 0.45;
+    let targetX = ped.x;
+    let targetZ = ped.z;
+    let venueId = slot.venueId ?? '';
+    let venueLabel = 'وسط المدينة (Downtown)';
+
+    if (slot.venueKind === 'home' || (slot.targetX !== undefined && slot.targetZ !== undefined)) {
+      targetX = (slot.targetX ?? ped.persona.home.x) + Math.cos(spreadAng) * spreadR;
+      targetZ = (slot.targetZ ?? ped.persona.home.z) + Math.sin(spreadAng) * 0.6;
+      venueId = 'home';
+      venueLabel = `${slot.placeLabelAr ?? ped.persona.home.labelAr} (${slot.placeLabelEn ?? ped.persona.home.labelEn})`;
+    } else {
+      const venue =
+        (slot.venueId
+          ? this.world.venues.find((v) => v.id === slot.venueId)
+          : this.world.venues.find((v) => v.kind === slot.venueKind)) ??
+        this.world.venues[0];
+      if (venue) {
+        targetX = venue.courtyardX + Math.cos(spreadAng) * spreadR;
+        targetZ = venue.courtyardZ + Math.sin(spreadAng) * spreadR;
+        venueId = venue.id;
+        venueLabel = `${venue.nameAr} (${venue.nameEn})`;
+      }
+    }
 
     ped.routinePhase = phase;
-    ped.routineVenueId = venue ? venue.id : (slot.venueId ?? '');
-    ped.routineVenueLabel = venue ? `${venue.nameAr} (${venue.nameEn})` : 'وسط المدينة (Downtown)';
+    ped.routineStepIndex = safeIdx;
+    ped.routineVenueId = venueId;
+    ped.routineVenueLabel = venueLabel;
     ped.routineTargetX = targetX;
     ped.routineTargetZ = targetZ;
     ped.routineStage =
-      Math.hypot(targetX - ped.x, targetZ - ped.z) < 3.2 ? 'dwell' : 'travel';
+      Math.hypot(targetX - ped.x, targetZ - ped.z) < 2.6 ? 'dwell' : 'travel';
     ped.routineDwellTimer = slot.dwellSeconds;
     ped.routineActivityAr = slot.activityAr;
     ped.routineActivityEn = slot.activityEn;
+    ped.stuckTimer = 0;
   }
 
   private spawnCollectibles(): void {
@@ -1677,8 +1712,9 @@ export class GameEngine {
   }
 
   private update(dt: number): void {
-    // Ocean animation, glowing venue door portals & mission beacon spin
+    // Ocean animation, traffic lights, glowing venue door portals & mission beacon spin
     this.world.oceanUniforms.uTime.value += dt;
+    this.world.updateTrafficLights(this.clock.elapsedTime);
     this.interiors.updatePortals(this.clock.elapsedTime);
     if (this.world.missionBeacon.visible) {
       this.world.missionBeacon.rotation.y += dt * 1.4;
@@ -2024,12 +2060,31 @@ export class GameEngine {
   private handleSitOrStand(): void {
     if (this.activeBench) {
       const b = this.activeBench;
-      const stepDist = b.seatKind === 'chair' ? 0.55 : 0.72;
-      this.playerX = b.x + Math.sin(b.heading) * stepDist;
-      this.playerZ = b.z + Math.cos(b.heading) * stepDist;
-      const resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.4);
-      this.playerX = resolved.x;
-      this.playerZ = resolved.z;
+      const isDiningChair = b.id.includes('-seat-');
+      if (isDiningChair) {
+        // Dining chairs face directly into tables, so step sideways beside the chair
+        const sideX = b.x + Math.cos(b.heading) * 0.72;
+        const sideZ = b.z - Math.sin(b.heading) * 0.72;
+        const trySide = this.resolveCircleCollisions(sideX, sideZ, 0.42);
+        if (!trySide.hit) {
+          this.playerX = trySide.x;
+          this.playerZ = trySide.z;
+        } else {
+          const alt = this.resolveCircleCollisions(
+            b.x - Math.cos(b.heading) * 0.72,
+            b.z + Math.sin(b.heading) * 0.72,
+            0.42
+          );
+          this.playerX = alt.x;
+          this.playerZ = alt.z;
+        }
+      } else {
+        this.playerX = b.x + Math.sin(b.heading) * 0.7;
+        this.playerZ = b.z + Math.cos(b.heading) * 0.7;
+        const resolved = this.resolveCircleCollisions(this.playerX, this.playerZ, 0.42);
+        this.playerX = resolved.x;
+        this.playerZ = resolved.z;
+      }
       this.playerY = this.getGroundHeight(this.playerX, this.playerZ);
       this.playerVy = 0;
       this.activeBench = null;
@@ -2042,9 +2097,9 @@ export class GameEngine {
     if (nearest) {
       this.crouching = false;
       this.activeBench = nearest;
-      this.playerX = nearest.x + Math.sin(nearest.heading) * 0.06;
-      this.playerZ = nearest.z + Math.cos(nearest.heading) * 0.06;
-      this.playerY = nearest.y + 0.02;
+      this.playerX = nearest.x + Math.sin(nearest.heading) * 0.04;
+      this.playerZ = nearest.z + Math.cos(nearest.heading) * 0.04;
+      this.playerY = nearest.y;
       this.playerVy = 0;
       this.playerHeading = nearest.heading;
       this.sound.playSit();
@@ -2120,6 +2175,7 @@ export class GameEngine {
       currentRoutinePlace: room ? `${room.nameAr} (${room.nameEn})` : '',
       insideVenueLabel: room ? `${room.nameAr} (${room.nameEn})` : '',
       customerState: stateDesc,
+      lifeSituation: actor.persona.personality,
     };
   }
 
@@ -2161,6 +2217,7 @@ export class GameEngine {
       insideVenueLabel: this.activeInterior
         ? `${this.activeInterior.nameAr} (${this.activeInterior.nameEn})`
         : undefined,
+      lifeSituation: ped.persona.lifeSituation,
     };
   }
 
@@ -2723,9 +2780,16 @@ export class GameEngine {
         }
       }
 
+      if (v.aiTurnCooldown > 0) {
+        v.aiTurnCooldown = Math.max(0, v.aiTurnCooldown - dt);
+      }
+
+      let isBraking = false;
+
       if (v.stunTimer > 0) {
         v.stunTimer -= dt;
         v.speed *= Math.exp(-3 * dt);
+        isBraking = true;
       } else if (v.isPolice && this.wantedLevel > 0) {
         // Police actively chases player!
         const dx = this.playerX - v.x;
@@ -2739,6 +2803,7 @@ export class GameEngine {
           v.speed = THREE.MathUtils.lerp(v.speed, 22 + this.wantedLevel * 2.8, dt * 2);
         } else {
           v.speed *= 0.9;
+          isBraking = true;
         }
 
         // Strobe police lights
@@ -2749,26 +2814,137 @@ export class GameEngine {
           (v.rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity = flash ? 0.2 : 3.2;
         }
       } else if (v.aiDriven) {
-        // Civilian traffic cruising along city avenues
-        v.speed = THREE.MathUtils.lerp(v.speed, v.aiTargetSpeed, dt * 1.5);
-        // Turn cleanly when reaching city bounds
-        if (Math.abs(v.x) > 122 || Math.abs(v.z) > 122) {
-          v.aiDir = (v.aiDir * -1) as 1 | -1;
-          v.heading += Math.PI;
-          v.x = THREE.MathUtils.clamp(v.x, -120, 120);
-          v.z = THREE.MathUtils.clamp(v.z, -120, 120);
-        } else {
-          // Occasional smooth intersection turn
-          const nearCrossX = this.world.roadCoords.some((r) => Math.abs(v.x - r) < 0.6);
-          const nearCrossZ = this.world.roadCoords.some((r) => Math.abs(v.z - r) < 0.6);
-          if (nearCrossX && nearCrossZ && Math.random() < 0.025) {
+        // Urban Traffic AI: stay in proper lane, obey red/amber traffic lights, and brake smoothly for vehicles & pedestrians ahead
+        const signals = getTrafficSignalState(this.clock.elapsedTime);
+        const absSin = Math.abs(Math.sin(v.heading));
+        const absCos = Math.abs(Math.cos(v.heading));
+        const alongZ = absCos >= absSin;
+        const dirSign: 1 | -1 = alongZ
+          ? Math.cos(v.heading) >= 0
+            ? 1
+            : -1
+          : Math.sin(v.heading) >= 0
+            ? 1
+            : -1;
+        v.aiAxis = alongZ ? 'z' : 'x';
+        v.aiDir = dirSign;
+
+        const cardinalHeading = alongZ
+          ? dirSign > 0
+            ? 0
+            : Math.PI
+          : dirSign > 0
+            ? Math.PI / 2
+            : -Math.PI / 2;
+
+        // Keep right-hand lane alignment (matching spawn convention: +3.2 for +dir, -3.2 for -dir)
+        const lateralCoord = alongZ ? v.x : v.z;
+        const nearestRoad = Math.round(lateralCoord / 40) * 40;
+        const targetLane = nearestRoad + dirSign * 3.2;
+        const laneErr = targetLane - lateralCoord;
+        const steerAdjust = THREE.MathUtils.clamp(laneErr * 0.14, -0.25, 0.25) * (alongZ ? dirSign : -dirSign);
+        const desiredHeading = cardinalHeading + steerAdjust;
+        v.heading += shortestAngleDiff(v.heading, desiredHeading) * (1 - Math.exp(-6 * dt));
+
+        let desiredSpeed = v.aiTargetSpeed;
+
+        // 1) Perimeter turnaround at outer ring road (-120 / +120)
+        if (Math.abs(v.x) > 121.5 || Math.abs(v.z) > 121.5) {
+          v.x = THREE.MathUtils.clamp(v.x, -121, 121);
+          v.z = THREE.MathUtils.clamp(v.z, -121, 121);
+          const turnSign = Math.random() > 0.5 ? 1 : -1;
+          v.heading = cardinalHeading + turnSign * (Math.PI / 2);
+          v.aiTurnCooldown = 2.8;
+          desiredSpeed = Math.min(desiredSpeed, 7.5);
+        }
+
+        // 2) Traffic Light Stop Line Enforcement (signalized avenues: -80, -40, 0, 40, 80)
+        const travelCoord = alongZ ? v.z : v.x;
+        const axisSignal = alongZ ? signals.ns : signals.ew;
+        const nextInterCoord = Math.round((travelCoord + dirSign * 20) / 40) * 40;
+        if (Math.abs(nextInterCoord) <= 80) {
+          const distToCenter = (nextInterCoord - travelCoord) * dirSign;
+          const distToStopLine = distToCenter - 10.6;
+          if (axisSignal !== 'green' && distToStopLine > -0.9 && distToStopLine < 18.5) {
+            isBraking = true;
+            if (distToStopLine <= 0.7) {
+              desiredSpeed = 0;
+            } else {
+              desiredSpeed = Math.min(desiredSpeed, distToStopLine * 0.92);
+            }
+          } else if (
+            axisSignal === 'green' &&
+            v.aiTurnCooldown <= 0 &&
+            Math.abs(distToCenter) < 1.35 &&
+            Math.abs(lateralCoord - targetLane) < 1.4 &&
+            Math.random() < 0.28
+          ) {
+            // Turn cleanly only on a green intersection when lined up in intersection center
             const turn = Math.random() > 0.5 ? Math.PI / 2 : -Math.PI / 2;
-            v.heading += turn;
+            v.heading = cardinalHeading + turn;
+            v.aiTurnCooldown = 3.2;
+            desiredSpeed = Math.min(desiredSpeed, 8.5);
           }
+        }
+
+        // 3) Forward Radar Collision Avoidance (all other vehicles + stopped/parked/player cars)
+        const fwdX = Math.sin(v.heading);
+        const fwdZ = Math.cos(v.heading);
+        for (const other of this.vehicles) {
+          if (other === v) continue;
+          const dx = other.x - v.x;
+          const dz = other.z - v.z;
+          const fwdProj = dx * fwdX + dz * fwdZ;
+          if (fwdProj <= 0.3 || fwdProj > 17.5) continue;
+          const latOffset = Math.abs(dx * fwdZ - dz * fwdX);
+          if (latOffset > 2.55) continue;
+
+          const safeGap = fwdProj - 4.85;
+          isBraking = true;
+          if (safeGap <= 1.15) {
+            desiredSpeed = 0;
+            break;
+          }
+          const sameWay = Math.sin(other.heading) * fwdX + Math.cos(other.heading) * fwdZ > 0.4;
+          const leadSpeed = sameWay ? Math.max(0, other.speed) : 0;
+          const followCap = Math.max(leadSpeed, safeGap * 1.15);
+          desiredSpeed = Math.min(desiredSpeed, safeGap < 4.5 ? safeGap * 1.05 : followCap);
+        }
+
+        // 4) Pedestrian Crosswalk Yielding
+        if (desiredSpeed > 0.5) {
+          for (const ped of this.peds) {
+            if (ped.knockTimer > 0 || ped.ridingState === 'seated') continue;
+            const dx = ped.x - v.x;
+            const dz = ped.z - v.z;
+            const fwdProj = dx * fwdX + dz * fwdZ;
+            if (fwdProj <= 0.2 || fwdProj > 8.5) continue;
+            const latOffset = Math.abs(dx * fwdZ - dz * fwdX);
+            if (latOffset < 1.85) {
+              isBraking = true;
+              desiredSpeed = Math.min(desiredSpeed, fwdProj < 3.6 ? 0 : (fwdProj - 2.6) * 1.1);
+            }
+          }
+        }
+
+        const accelRate = desiredSpeed < v.speed ? 4.8 : 2.1;
+        v.speed = THREE.MathUtils.lerp(v.speed, desiredSpeed, 1 - Math.exp(-accelRate * dt));
+        if (v.speed < 0.08 && desiredSpeed <= 0.05) {
+          v.speed = 0;
+          isBraking = true;
         }
       } else {
         // Parked vehicle friction
         v.speed *= Math.exp(-3 * dt);
+      }
+
+      if (v.aiDriven || (!v.isPolice && v !== this.activeVehicle)) {
+        v.rig.taillights.forEach((tl) => {
+          const mat = tl.material as THREE.MeshStandardMaterial;
+          if (mat && typeof mat.emissiveIntensity === 'number') {
+            mat.emissiveIntensity = isBraking || Math.abs(v.speed) < 0.4 ? 2.4 : 0.7;
+          }
+        });
       }
 
       if (Math.abs(v.speed) > 0.08) {
@@ -2776,8 +2952,8 @@ export class GameEngine {
         v.z += Math.cos(v.heading) * v.speed * dt;
         const bodyRes = this.resolveVehicleWorldCollisions(v);
         if (bodyRes.hit) {
-          v.heading += v.isPolice ? Math.PI * 0.35 : Math.PI * 0.65;
-          v.speed *= 0.35;
+          v.heading += v.isPolice ? Math.PI * 0.35 : Math.PI * 0.5;
+          v.speed *= 0.25;
         }
 
         v.wheelSpin += (v.speed / 0.38) * dt;
@@ -2981,9 +3157,13 @@ export class GameEngine {
 
       ped.rig.group.rotation.x = 0;
 
-      // Sync daily routine slot when time-of-day transitions
+      // Sync daily routine schedule when time-of-day transitions
       if (ped.routinePhase !== currentPhase && ped.behaviorMode === 'patrol') {
-        this.assignPedRoutine(ped, currentPhase);
+        this.assignPedRoutine(ped, currentPhase, 0);
+      }
+
+      if (ped.avoidTimer > 0) {
+        ped.avoidTimer = Math.max(0, ped.avoidTimer - dt);
       }
 
       const distToPlayer = Math.hypot(ped.x - this.playerX, ped.z - this.playerZ);
@@ -3071,7 +3251,7 @@ export class GameEngine {
         ped.pauseTimer -= dt;
         animState = 'idle';
       } else if (ped.routineStage === 'dwell') {
-        // Dwelling & living out daily routine at assigned city venue (Hospital, Police HQ, Cafe, Bistro, Nightclub, Plaza)
+        // Purposefully staying at destination (Workplace, Shop, Cafe, Hospital, or Home) without circular wandering
         ped.routineDwellTimer -= dt;
         animState = 'idle';
 
@@ -3079,22 +3259,23 @@ export class GameEngine {
           bobY = Math.abs(Math.sin(elapsedTime * 5.2 + i * 0.8)) * 0.05;
         }
 
-        const venue = this.world.venues.find((v) => v.id === ped.routineVenueId);
-        if (venue) {
-          const faceAngle = Math.atan2(venue.x - ped.x, venue.z - ped.z);
-          ped.heading += shortestAngleDiff(ped.heading, faceAngle) * (1 - Math.exp(-3 * dt));
+        if (ped.routineVenueId === 'home') {
+          const homeLook = Math.atan2(ped.persona.home.x - ped.x, ped.persona.home.z - ped.z - 2.0);
+          ped.heading += shortestAngleDiff(ped.heading, homeLook) * (1 - Math.exp(-3 * dt));
+        } else {
+          const venue = this.world.venues.find((v) => v.id === ped.routineVenueId);
+          if (venue) {
+            const faceAngle = Math.atan2(venue.x - ped.x, venue.z - ped.z);
+            ped.heading += shortestAngleDiff(ped.heading, faceAngle) * (1 - Math.exp(-3 * dt));
+          }
         }
 
-        if (ped.routineDwellTimer <= 0 && venue) {
-          // Stroll gently within the venue courtyard so NPCs remain lively
-          const shiftAng = ((elapsedTime * 0.37 + i * 1.9) % (Math.PI * 2));
-          ped.routineTargetX = venue.courtyardX + Math.cos(shiftAng) * 2.4;
-          ped.routineTargetZ = venue.courtyardZ + Math.sin(shiftAng) * 2.4;
-          ped.routineStage = 'travel';
-          ped.routineDwellTimer = 14 + (i % 5) * 3;
+        if (ped.routineDwellTimer <= 0) {
+          // Advance cleanly to next real stop in daily routine (Home <-> Work <-> Errand/Cafe)
+          this.assignPedRoutine(ped, currentPhase, ped.routineStepIndex + 1);
         }
       } else {
-        // Travel smoothly along city sidewalks to current Daily Routine venue
+        // Purposeful sidewalk commute to current destination (Home, Workplace, Cafe, Clinic, etc.)
         const distDest = Math.hypot(ped.routineTargetX - ped.x, ped.routineTargetZ - ped.z);
         if (distDest <= 1.85) {
           ped.routineStage = 'dwell';
@@ -3110,14 +3291,30 @@ export class GameEngine {
           const dzW = wz - ped.z;
           const distW = Math.max(0.01, Math.hypot(dxW, dzW));
           const moveSpeed = baseWalk * rainBoost;
-          ped.x += (dxW / distW) * moveSpeed * dt;
-          ped.z += (dzW / distW) * moveSpeed * dt;
-          const targetH = Math.atan2(dxW, dzW);
+          let targetH = Math.atan2(dxW, dzW);
+          if (ped.avoidTimer > 0) {
+            targetH += ped.avoidSide * 0.65;
+          }
+          ped.x += Math.sin(targetH) * moveSpeed * dt;
+          ped.z += Math.cos(targetH) * moveSpeed * dt;
           ped.heading += shortestAngleDiff(ped.heading, targetH) * (1 - Math.exp(-9 * dt));
           animState =
             this.rainIntensity > 0.72 && !ped.persona.role.startsWith('police')
               ? 'run'
               : 'walk';
+
+          // Stuck detector: switch detour side if blocked for > 1.4s
+          ped.stuckTimer += dt;
+          if (ped.stuckTimer >= 1.4) {
+            const moved = Math.hypot(ped.x - ped.lastCheckX, ped.z - ped.lastCheckZ);
+            ped.lastCheckX = ped.x;
+            ped.lastCheckZ = ped.z;
+            ped.stuckTimer = 0;
+            if (moved < 0.45) {
+              ped.avoidSide = (ped.avoidSide * -1) as 1 | -1;
+              ped.avoidTimer = 1.1;
+            }
+          }
         }
       }
 
@@ -3129,11 +3326,14 @@ export class GameEngine {
       ped.z = pedWall.z;
       if (pedWall.hit) {
         if (isFleeing) {
-          ped.fleeAngle += Math.PI * 0.45;
+          ped.fleeAngle += ped.avoidSide * Math.PI * 0.45;
         } else if (ped.behaviorMode === 'follow' || ped.routineStage === 'travel') {
-          const slideAngle = ped.heading + Math.PI * 0.38;
-          ped.x += Math.sin(slideAngle) * 1.45 * dt;
-          ped.z += Math.cos(slideAngle) * 1.45 * dt;
+          if (ped.avoidTimer <= 0) {
+            ped.avoidTimer = 0.75;
+          }
+          const slideAngle = ped.heading + ped.avoidSide * (Math.PI * 0.42);
+          ped.x += Math.sin(slideAngle) * 1.35 * dt;
+          ped.z += Math.cos(slideAngle) * 1.35 * dt;
         } else {
           ped.dir = (ped.dir * -1) as 1 | -1;
         }
@@ -3298,6 +3498,19 @@ export class GameEngine {
 
   private updateInteriorActors(room: InteriorRoom, dt: number): void {
     const animateActor = (actor: InteriorActor, state: NpcAnimState) => {
+      // Adjust procedural rig hip/prop pivots cleanly without lifting root actor.y off the floor
+      if (state === 'sit') {
+        actor.procedural.torso.position.y = 0.48;
+        actor.procedural.leftLeg.position.y = 0.48;
+        actor.procedural.rightLeg.position.y = 0.48;
+        actor.heldProp.position.set(0.22, 0.62, 0.25);
+      } else {
+        actor.procedural.torso.position.y = 0.88;
+        actor.procedural.leftLeg.position.y = 0.88;
+        actor.procedural.rightLeg.position.y = 0.88;
+        actor.heldProp.position.set(0.24, 0.96, 0.25);
+      }
+
       if (actor.external) {
         setExternalNpcAnimState(actor.external, state, dt);
       } else {
@@ -3403,7 +3616,7 @@ export class GameEngine {
           if (dist < 0.42) {
             actor.x = seat.x;
             actor.z = seat.z;
-            actor.y = seat.seatY;
+            actor.y = room.floorY;
             actor.heading = seat.heading;
             actor.state = 'sitting';
             actor.stateTimer = 11 + Math.random() * 8;
@@ -3429,7 +3642,7 @@ export class GameEngine {
         if (seat) {
           actor.x = seat.x;
           actor.z = seat.z;
-          actor.y = seat.seatY;
+          actor.y = room.floorY;
           actor.heading = seat.heading;
         }
         anim = 'sit';
@@ -3440,8 +3653,13 @@ export class GameEngine {
             actor.assignedSeatId = null;
           }
           if (seat) {
-            actor.x = seat.x - Math.sin(seat.heading) * 0.45;
-            actor.z = seat.z - Math.cos(seat.heading) * 0.45;
+            if (seat.id.includes('-seat-')) {
+              actor.x = seat.x + Math.cos(seat.heading) * 0.62;
+              actor.z = seat.z - Math.sin(seat.heading) * 0.62;
+            } else {
+              actor.x = seat.x + Math.sin(seat.heading) * 0.56;
+              actor.z = seat.z + Math.cos(seat.heading) * 0.56;
+            }
           }
           actor.y = room.floorY;
           actor.targetX = room.exitX + (Math.random() - 0.5) * 2.5;

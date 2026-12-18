@@ -1083,6 +1083,75 @@ export function upgradeCityWithExternalAssets(
   }
 
   // 3. Upgrade City Park & Sidewalk Benches with Real Internet GLB Benches
+  const normalizeBenchTemplate = (rawTpl: THREE.Object3D): THREE.Group => {
+    const inner = rawTpl.clone(true);
+    const wrapper = new THREE.Group();
+    wrapper.add(inner);
+    wrapper.updateMatrixWorld(true);
+
+    let box = new THREE.Box3().setFromObject(wrapper);
+    let size = new THREE.Vector3();
+    box.getSize(size);
+
+    // Ensure bench width runs along X axis (front/back along Z)
+    if (size.z > size.x * 1.15) {
+      inner.rotation.y += Math.PI * 0.5;
+      wrapper.updateMatrixWorld(true);
+      box = new THREE.Box3().setFromObject(wrapper);
+      box.getSize(size);
+    }
+
+    // Uniformly scale so width along X matches 1.72m park bench standard
+    const spanX = Math.max(0.25, size.x);
+    const scaleFactor = 1.72 / spanX;
+    inner.scale.multiplyScalar(scaleFactor);
+    wrapper.updateMatrixWorld(true);
+
+    // Center XZ and ground Y = 0
+    box = new THREE.Box3().setFromObject(wrapper);
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    inner.position.x -= center.x;
+    inner.position.z -= center.z;
+    inner.position.y -= box.min.y;
+    wrapper.updateMatrixWorld(true);
+
+    // Detect backrest side by averaging Z of upper-half vertices (> 55% height); ensure backrest is at -Z (front opens +Z)
+    box = new THREE.Box3().setFromObject(wrapper);
+    box.getSize(size);
+    const upperYThreshold = box.min.y + size.y * 0.55;
+    let sumZ = 0;
+    let count = 0;
+    const vPos = new THREE.Vector3();
+    wrapper.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      const posAttr = mesh.geometry.getAttribute('position');
+      if (!posAttr) return;
+      const step = Math.max(1, Math.floor(posAttr.count / 120));
+      for (let i = 0; i < posAttr.count; i += step) {
+        vPos.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+        if (vPos.y >= upperYThreshold) {
+          sumZ += vPos.z;
+          count++;
+        }
+      }
+    });
+
+    if (count > 0 && sumZ / count > 0.02) {
+      inner.rotation.y += Math.PI;
+      wrapper.updateMatrixWorld(true);
+      box = new THREE.Box3().setFromObject(wrapper);
+      box.getCenter(center);
+      inner.position.x -= center.x;
+      inner.position.z -= center.z;
+      inner.position.y -= box.min.y;
+      wrapper.updateMatrixWorld(true);
+    }
+
+    return wrapper;
+  };
+
   if (targets.benchSpots.length > 0) {
     trackUnit(
       Promise.all([
@@ -1095,13 +1164,13 @@ export function upgradeCityWithExternalAssets(
             targets.scene.remove(oldMesh);
           }
 
+          const normNyc = normalizeBenchTemplate(nycBenchTpl);
+          const normSlatted = normalizeBenchTemplate(slattedBenchTpl);
+
           targets.benchSpots.forEach((spot, idx) => {
-            const tpl = idx % 2 === 0 ? nycBenchTpl : slattedBenchTpl;
+            const tpl = idx % 2 === 0 ? normNyc : normSlatted;
             const bench = tpl.clone(true);
-            // Ground cleanly without shifting XZ away from backrest center
-            bench.updateMatrixWorld(true);
-            const box = new THREE.Box3().setFromObject(bench);
-            bench.position.set(spot.x, spot.y - box.min.y, spot.z);
+            bench.position.set(spot.x, spot.y, spot.z);
             bench.rotation.y = spot.heading;
             targets.scene.add(bench);
           });

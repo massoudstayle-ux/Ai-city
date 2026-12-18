@@ -430,6 +430,47 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
     stopAudio,
   ]);
 
+  const fetchBackgroundTts = async (replyText: string, seq: number): Promise<void> => {
+    const ttsController = new AbortController();
+    const ttsTimeout = window.setTimeout(() => ttsController.abort(), 7500);
+    try {
+      const ttsRes = await fetch(`${serverBaseUrl}/api/npc-tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ttsController.signal,
+        body: JSON.stringify({
+          text: replyText,
+          voice: npc.voice,
+          voiceStyle: npc.voiceStyle,
+        }),
+      });
+      const ttsRaw = await ttsRes.text();
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
+      const ttsData = tryParseJson(ttsRaw);
+      if (ttsRes.ok && ttsData?.audioBase64) {
+        const blobUrl = base64ToWavBlobUrl(
+          ttsData.audioBase64,
+          ttsData.mimeType || 'audio/wav'
+        );
+        ownedUrlsRef.current.add(blobUrl);
+        setLastAudioUrl(blobUrl);
+        if (!muted) {
+          playAudioUrl(blobUrl, replyText);
+        }
+        return;
+      }
+      if (!muted) {
+        speakWithDeviceTts(replyText);
+      }
+    } catch {
+      if (mountedRef.current && requestSeqRef.current === seq && !muted) {
+        speakWithDeviceTts(replyText);
+      }
+    } finally {
+      window.clearTimeout(ttsTimeout);
+    }
+  };
+
   const sendMessage = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed || sending) return;
@@ -450,7 +491,6 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       text: m.text,
     }));
 
-    // Stored in conversation memory for multi-turn context.
     onAppendMessage(npc.id, playerMsg);
     setSending(true);
 
@@ -463,54 +503,80 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
         return;
       }
 
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+      const payloadJson = JSON.stringify({
+        npcId: npc.id,
+        npcName: npc.name,
+        npcRoleLabel: npc.roleLabel,
+        npcPersonality: npc.personality,
+        npcBackstory: npc.backstory,
+        npcSpeakingStyle: npc.speakingStyle,
+        voice: npc.voice,
+        voiceStyle: npc.voiceStyle,
+        playerMessage: trimmed,
+        skipTts: true,
+        history: historySnapshot,
+        worldContext: {
+          districtName,
+          wantedLevel,
+          cash,
+          stuntsCompleted,
+          missionsCompleted,
+          scared: npc.scared,
+          timePhase,
+          weather,
+          npcMood: npc.mood,
+          npcTrust: npc.trust,
+          behaviorMode: npc.behaviorMode,
+          memoryNote: npc.memoryNote,
+          nearbyCarSummary: npc.nearbyCarSummary,
+          followersCount: npc.followersCount,
+          currentActivity: npc.currentActivity,
+          currentRoutinePlace: npc.currentRoutinePlace,
+          insideVenueLabel: npc.insideVenueLabel,
+          customerState: npc.customerState,
+          lifeSituation: npc.lifeSituation,
+        },
+      });
+
+      const attemptTextFetch = async (timeoutMs: number) => {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(`${serverBaseUrl}/api/npc-voice-reply`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: payloadJson,
+          });
+          const bodyText = await res.text();
+          return { res, bodyText };
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+      };
+
       let res: Response;
-      let rawText: string;
+      let rawResponseText: string;
       try {
-        res = await fetch(`${serverBaseUrl}/api/npc-voice-reply`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            npcId: npc.id,
-            npcName: npc.name,
-            npcRoleLabel: npc.roleLabel,
-            npcPersonality: npc.personality,
-            npcBackstory: npc.backstory,
-            npcSpeakingStyle: npc.speakingStyle,
-            voice: npc.voice,
-            voiceStyle: npc.voiceStyle,
-            playerMessage: trimmed,
-            history: historySnapshot,
-            worldContext: {
-              districtName,
-              wantedLevel,
-              cash,
-              stuntsCompleted,
-              missionsCompleted,
-              scared: npc.scared,
-              timePhase,
-              weather,
-              npcMood: npc.mood,
-              npcTrust: npc.trust,
-              behaviorMode: npc.behaviorMode,
-              memoryNote: npc.memoryNote,
-              nearbyCarSummary: npc.nearbyCarSummary,
-              followersCount: npc.followersCount,
-              currentActivity: npc.currentActivity,
-              currentRoutinePlace: npc.currentRoutinePlace,
-              insideVenueLabel: npc.insideVenueLabel,
-              customerState: npc.customerState,
-            },
-          }),
-        });
-        rawText = await res.text();
-      } finally {
-        window.clearTimeout(timeoutId);
+        const first = await attemptTextFetch(14000);
+        if (!first.res.ok && first.res.status >= 500) {
+          await new Promise((r) => window.setTimeout(r, 300));
+          const retry = await attemptTextFetch(14000);
+          res = retry.res;
+          rawResponseText = retry.bodyText;
+        } else {
+          res = first.res;
+          rawResponseText = first.bodyText;
+        }
+      } catch (firstErr) {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return;
+        const retry = await attemptTextFetch(14000);
+        res = retry.res;
+        rawResponseText = retry.bodyText;
+        void firstErr;
       }
 
-      const data = tryParseJson(rawText);
+      const data = tryParseJson(rawResponseText);
 
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
 
@@ -571,7 +637,7 @@ export const NpcChatModal: React.FC<NpcChatModalProps> = ({
       } else {
         setLastAudioUrl(null);
         if (!muted) {
-          speakWithDeviceTts(data.replyText);
+          void fetchBackgroundTts(data.replyText, seq);
         }
       }
     } catch (err) {
